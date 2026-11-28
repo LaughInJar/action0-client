@@ -24,6 +24,7 @@ from twisted.internet.threads import deferToThreadPool
 from twisted.web.client import Agent
 from twisted.web.client import PartialDownloadError
 from twisted.web.client import RedirectAgent
+from twisted.web.client import RequestTransmissionFailed
 from twisted.web.client import ResponseDone
 from twisted.web.client import ResponseFailed
 from twisted.web.client import readBody
@@ -269,8 +270,9 @@ class _SpoolingProtocol(Protocol):
         """
         Fire :py:attr:`finished`: with the spool if the response was
         delivered in full (``ResponseDone``, or ``PotentialDataLoss`` for
-        a body delimited by the end of the connection — the same rule
-        ``readBody`` applies), otherwise with the reason.
+        a body delimited by the end of the connection — which the
+        preloading path accepts as well, see
+        :py:func:`_connection_delimited`), otherwise with the reason.
 
         :param reason: why no more data is coming
         """
@@ -298,6 +300,40 @@ class _SpoolingProtocol(Protocol):
         if not self._writing:
             # otherwise the running write's callback closes it
             self._spool.close()
+
+
+def _connection_delimited(failure: Failure) -> bytes:
+    """
+    The errback for ``readBody``: accept a body that was delimited by
+    the end of the connection (no ``Content-Length``, not chunked — the
+    HTTP/1.0 way). Twisted cannot tell such a body from one that was cut
+    off and reports ``PotentialDataLoss``, which ``readBody`` turns into
+    a ``PartialDownloadError`` carrying the bytes. Every other backend
+    (and the spooling path here) returns that body, so this one does too.
+
+    :param failure: what ``readBody`` failed with
+    :return: the body bytes of a ``PartialDownloadError``
+    :raises BaseException: every other failure, unchanged
+    """
+    error = failure.value
+    if not isinstance(error, PartialDownloadError):
+        failure.raiseException()
+    return error.response or b""
+
+
+# what Twisted raises for a timeout: of a Deferred (addTimeout), of
+# connecting, and of an established TCP connection
+_TIMEOUTS = (defer.TimeoutError, internet_error.TimeoutError, internet_error.TCPTimedOutError)
+
+
+def _timed_out(error: Exception) -> bool:
+    """
+    :param error: a ``ResponseFailed`` or ``RequestTransmissionFailed``,
+                  which wrap the failures of the connection
+    :return: whether one of the wrapped failures is a timeout
+    """
+    reasons = getattr(error, "reasons", None) or ()
+    return any(isinstance(getattr(reason, "value", None), _TIMEOUTS) for reason in reasons)
 
 
 def _twisted_headers(request: Request) -> TwistedHeaders:
@@ -448,7 +484,8 @@ class TwistedBackend(BaseDeferredBackend):
             protocol = _SpoolingProtocol(new_spool(request), spool_memory(request), self._clock)
             answer.deliverBody(protocol)
             return protocol.finished.addCallback(self._convert, answer, request)
-        return readBody(answer).addCallback(self._convert, answer, request)
+        body: Deferred[bytes] = readBody(answer).addErrback(_connection_delimited)
+        return body.addCallback(self._convert, answer, request)
 
     def _convert(self, body: BodyTypes, answer: Any, request: Request) -> Response:
         """
@@ -484,7 +521,13 @@ class TwistedBackend(BaseDeferredBackend):
         :param request: the request that was being sent
         :return: the normalized exception (unknown types pass through)
         """
-        if isinstance(error, (defer.TimeoutError, internet_error.TimeoutError)):
+        if isinstance(error, _TIMEOUTS):
+            return TimeoutError(str(error) or type(error).__name__, request=request)
+        # the connection failing while the request is written, or while
+        # the response is read: two sibling classes, neither derives from
+        # the other
+        wrappers = (ResponseFailed, RequestTransmissionFailed)
+        if isinstance(error, wrappers) and _timed_out(error):
             return TimeoutError(str(error) or type(error).__name__, request=request)
         if isinstance(
             error,
@@ -494,6 +537,7 @@ class TwistedBackend(BaseDeferredBackend):
                 internet_error.ConnectingCancelledError,
                 internet_error.DNSLookupError,
                 ResponseFailed,
+                RequestTransmissionFailed,
                 PartialDownloadError,
             ),
         ):

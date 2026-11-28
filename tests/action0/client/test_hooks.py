@@ -1,5 +1,6 @@
 import logging
 import unittest
+from unittest import mock
 
 from action0.client import Hook
 from action0.client import LoggingHook
@@ -63,6 +64,50 @@ class LoggingHookTestCase(unittest.TestCase):
 
         self.assertTrue(logs.output[-1].startswith("ERROR"))
         self.assertIn("ConnectionResetError", logs.output[-1])
+
+    def test_error_line_does_not_repeat_the_secrets_of_the_url(self) -> None:
+        """
+        Test that the error line is scrubbed: the message of an HTTP
+        library's error tends to quote the URL, which would put the
+        secret next to its redacted copy.
+        """
+        url = "https://user:p%40ss@example.com/x?api_key=SECRET123&q=1"
+
+        def explode(request: Request) -> Response:
+            # the way requests/urllib3 word it: path and query, as sent
+            raise ConnectionError(
+                f"Max retries exceeded with url: /x?api_key=SECRET123&q=1 (for {url}, p@ss)"
+            )
+
+        logger = logging.getLogger("test.logging-hook-error-secrets")
+        backend = StubBackend(explode, hooks=[LoggingHook(logger)])
+
+        with self.assertLogs(logger, level=logging.WARNING) as logs:
+            with self.assertRaises(ConnectionError) as caught:
+                backend.send(Request(url))
+
+        line = logs.output[-1]
+        self.assertNotIn("SECRET123", line)
+        self.assertNotIn("p%40ss", line)
+        self.assertNotIn("p@ss", line)
+        self.assertIn("ConnectionError", line)
+        self.assertIn("/x?api_key=***&q=1", line)
+        # only the log line is scrubbed, the error itself is untouched
+        self.assertIn("SECRET123", str(caught.exception))
+
+    def test_error_line_is_skipped_when_the_level_is_off(self) -> None:
+        """
+        Test that the error text is not even prepared when the logger
+        would drop the line anyway.
+        """
+        logger = logging.getLogger("test.logging-hook-error-off")
+        logger.setLevel(logging.ERROR)
+        hook = LoggingHook(logger, error_level=logging.WARNING)
+
+        with mock.patch("action0.client.hooks.scrubbed") as scrubbed:
+            hook.on_error(Request("https://example.com/"), RuntimeError("boom"), 0.1)
+
+        scrubbed.assert_not_called()
 
     def test_default_logger_is_the_module_logger(self) -> None:
         """

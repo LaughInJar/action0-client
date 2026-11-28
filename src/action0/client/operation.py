@@ -50,6 +50,7 @@ from typing import Mapping
 from typing import TypeVar
 from typing import cast
 from typing import dataclass_transform
+from urllib.parse import quote
 
 from action0.req import Header
 from action0.req import Headers
@@ -137,6 +138,79 @@ def reserved_field_names() -> frozenset[str]:
     :return: the reserved names
     """
     return frozenset(_public_names(Operation) | _public_names(JsonOperation))
+
+
+# What stays raw when a path is percent-encoded, on top of quote()'s
+# always-safe unreserved characters: the characters RFC 3986 allows in a
+# path segment. The literal text of a template keeps its "/" (it separates
+# the segments) and its ";". A parameter VALUE keeps neither: its "/" must
+# not split the segment, and its ";" must not start path parameters
+# (";jsessionid=...", matrix parameters) on servers that know them.
+_TEMPLATE_SAFE = "/:@!$&'()*+,;="
+_VALUE_SAFE = ":@!$&'()*+,="
+
+
+def _path_value(owner: str, name: str, text: str, allow_slash: bool) -> str:
+    """
+    Percent-encode the text of a path parameter for its place in the
+    path: as one segment, or — with ``allow_slash`` — as the segments its
+    slashes separate.
+
+    :param owner: the operation class name (for error messages)
+    :param name: the field name (for error messages)
+    :param text: the serialized value
+    :param allow_slash: whether a "/" in the value separates segments
+    :return: the percent-encoded text to put into the path
+    :raises ValueError: if a segment is empty, "." or ".." — each would
+                        address another endpoint than the template says
+    """
+    segments = text.split("/") if allow_slash else [text]
+    for segment in segments:
+        if segment in ("", ".", ".."):
+            raise ValueError(
+                f"{owner}: path parameter {name!r} is {text!r} — an empty, '.' or '..'"
+                " path segment would address a different path than the operation's"
+                " template"
+            )
+    return "/".join(quote(segment, safe=_VALUE_SAFE) for segment in segments)
+
+
+def _render_path(template: str, values: Mapping[str, str]) -> str:
+    """
+    Fill a path template with (already percent-encoded) parameter values.
+
+    :param template: the path template, e.g. ``"/items/{item_id}"``
+    :param values: the encoded value per placeholder name
+    :return: the percent-encoded path
+    """
+    parts: list[str] = []
+    for literal, name, _spec, _conversion in string.Formatter().parse(template):
+        parts.append(quote(literal, safe=_TEMPLATE_SAFE))
+        if name is not None:
+            parts.append(values[name])
+    return "".join(parts)
+
+
+def _joined(base: Url, encoded_path: str) -> Url:
+    """
+    Append a percent-encoded path to a base URL, joined with exactly one
+    "/" (``Url.__truediv__``, which only takes a decoded path and would
+    encode the escapes a second time — hence the detour over
+    ``raw_path``).
+
+    :param base: the base URL (not modified)
+    :param encoded_path: the percent-encoded path to append
+    :return: a new URL
+    """
+    # A base with neither a path nor an authority has nothing to join to,
+    # and "/" would leave the result a relative path ("items"); such a
+    # base stands for the root, so that the path is rendered as it is
+    # written ("/items")
+    if not base.path and base.hostname is None:
+        base = base.copy(path="/")
+    url = base / ""  # the base path, ending in the one joining "/"
+    url.raw_path = url.raw_path + encoded_path.lstrip("/")
+    return url
 
 
 def _placeholders(path: str) -> set[str]:
@@ -260,9 +334,10 @@ class Operation(Generic[R_co], ABC):
     path: ClassVar[str] = ""
     """The path template of the endpoint, appended to the client's base URL.
     ``{placeholder}`` names are filled from the operation's
-    :py:func:`~action0.client.fields.path_param` fields. A leading ``/`` is
-    optional — the path is always joined to the base URL with exactly one
-    ``/``."""
+    :py:func:`~action0.client.fields.path_param` fields — each value
+    percent-encoded as one path segment, so that it cannot change the
+    shape of the path. A leading ``/`` is optional — the path is always
+    joined to the base URL with exactly one ``/``."""
 
     accept: ClassVar[str | None] = None
     """The ``Accept`` header to send, unless one is set explicitly; ``None``
@@ -376,8 +451,9 @@ class Operation(Generic[R_co], ABC):
                          a request for the path alone, ``/shelves/a/items``
                          (handy for inspecting)
         :return: the request, ready to be sent through a backend
-        :raises ValueError: if a path parameter is ``None``, or a value
-                            cannot be serialized for its location
+        :raises ValueError: if a path parameter is ``None``, empty, ``.``
+                            or ``..``, or a value cannot be serialized
+                            for its location
         """
         if base_url is None:
             base = Url()
@@ -416,7 +492,7 @@ class Operation(Generic[R_co], ABC):
 
             name = spec.alias or field.name
             if spec.location is Location.PATH:
-                path_values[field.name] = self._path_str(field.name, value)
+                path_values[field.name] = self._path_str(field.name, value, spec.allow_slash)
             elif spec.location is Location.QUERY:
                 query_items.append((name, self.serialize_value(value)))
             elif spec.location is Location.HEADER:
@@ -431,14 +507,11 @@ class Operation(Generic[R_co], ABC):
             else:  # Location.BODY
                 raw_body = cast("BodyTypes", value)
 
-        # the operation path is always relative to the base URL; "/" joins
-        # them exactly once (Url.__truediv__). A base with neither a path
-        # nor an authority has nothing to join to, and "/" would leave the
-        # result a relative path ("items"); such a base stands for the
-        # root, so that the path is rendered as it is written ("/items")
-        if self.path and not base.path and base.hostname is None:
-            base = base.copy(path="/")
-        url = base / self.path.format_map(path_values) if self.path else base.copy()
+        # the operation path is always relative to the base URL
+        if self.path:
+            url = _joined(base, _render_path(self.path, path_values))
+        else:
+            url = base.copy()
         for name, value_s in query_items:
             url.query.add(name, value_s)
 
@@ -500,21 +573,25 @@ class Operation(Generic[R_co], ABC):
             " serialize= callable to the field"
         )
 
-    def _path_str(self, name: str, value: Any) -> str:
+    def _path_str(self, name: str, value: Any, allow_slash: bool = False) -> str:
         """
-        Serialize a path parameter value to the string substituted into the
-        template (booleans in web style, like everywhere else).
+        Serialize a path parameter value to the text substituted into the
+        template (booleans in web style, like everywhere else),
+        percent-encoded as ONE path segment: a value can never add
+        segments to the path, or remove some with ".."
 
         :param name: the field name (for error messages)
         :param value: the field value
-        :return: the path segment text (percent-encoding happens when the
-                 URL is rendered)
-        :raises ValueError: if the value is no scalar
+        :param allow_slash: whether a "/" in the value separates segments
+                            (``path_param(allow_slash=True)``)
+        :return: the percent-encoded path segment text
+        :raises ValueError: if the value is no scalar, or is (or with
+                            ``allow_slash`` contains) an empty, "." or
+                            ".." segment
         """
         scalar = self._scalar(value)
-        if isinstance(scalar, bool):
-            return "true" if scalar else "false"
-        return str(scalar)
+        text = ("true" if scalar else "false") if isinstance(scalar, bool) else str(scalar)
+        return _path_value(type(self).__name__, name, text, allow_slash)
 
     def serialize_json_value(self, value: Any) -> Any:
         """
@@ -670,10 +747,20 @@ class JsonOperation(Operation[R_co]):
 
         :param response: the response, already vetted by :py:meth:`check`
         :return: the parsed result
-        :raises action0.client.errors.PayloadError: if the body is empty
-                or no valid JSON
+        :raises action0.client.errors.PayloadError: if the body is
+                empty, cannot be decoded as text, or is no valid JSON
         """
-        text = response.body_str()
+        try:
+            text = response.body_str()
+        except (ValueError, LookupError) as error:
+            # bytes that are invalid in the declared charset (a
+            # UnicodeDecodeError is a ValueError), or a charset Python
+            # does not know: an unusable payload like malformed JSON
+            raise PayloadError(
+                f"{type(self).__name__}: cannot decode the body as text ({error})",
+                request=response.request,
+                response=response,
+            ) from error
         if text is None or not text.strip():
             raise PayloadError(
                 f"{type(self).__name__}: expected a JSON body, got none",

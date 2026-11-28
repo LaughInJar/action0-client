@@ -38,6 +38,12 @@ A response is stored under a digest of
 The body is always part of the key, so two requests that differ only in
 their body can never be answered with each other's response.
 
+The URL goes into the key normalized, so that two spellings of the same
+URL share one entry: `/%7Euser?q=a%20b` and `/~user?q=a+b`, a default
+port written out or not, `/a/../b` and `/b`. The order of the query
+parameters is kept — to a server, and to a signature over the query, it
+can matter. The request itself is sent as it was written.
+
 The `vary_headers` are the only headers in the key. Volatile headers — a
 bearer token that is rotated, a signature, a timestamp — therefore never
 fragment the cache. The flip side: **if the response depends on who is

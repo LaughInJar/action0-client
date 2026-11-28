@@ -25,6 +25,7 @@ from ..options import BodyMode
 from ._body import CHUNK_SIZE
 from ._body import body_mode
 from ._body import deliver
+from ._headers import clean_headers
 
 DEFAULT_TIMEOUT = 30.0
 """The default total number of seconds to wait for connect + read."""
@@ -128,8 +129,9 @@ class Urllib3Backend(BaseSyncBackend):
             body = deliver(request, mode, chunks, close, self.translate_error)
         return Response(
             answer.status,
-            # urllib3's HTTPHeaderDict keeps multiple lines per field
-            headers=list(answer.headers.items()),
+            # urllib3's HTTPHeaderDict keeps multiple lines per field —
+            # and a folded value as it was sent, line break included
+            headers=clean_headers(answer.headers.items()),
             body=body,
             reason=answer.reason,
             http_version=_HTTP_VERSIONS.get(answer.version, "HTTP/1.1"),
@@ -145,8 +147,14 @@ class Urllib3Backend(BaseSyncBackend):
         :param request: the request that was being sent
         :return: the normalized exception (unknown types pass through)
         """
-        # a timeout may arrive bare or wrapped in a MaxRetryError once the
-        # retry budget is exhausted — surface both as the timeout family
+        # both may arrive bare or wrapped in a MaxRetryError once the retry
+        # budget is exhausted
+        reason = error.reason if isinstance(error, urllib3.exceptions.MaxRetryError) else error
+        # a connection that could not be established (refused, host not
+        # found) is no timeout, although urllib3 derives its
+        # NewConnectionError from ConnectTimeoutError — checked first
+        if isinstance(reason, urllib3.exceptions.NewConnectionError):
+            return TransportError(str(reason) or type(reason).__name__, request=request)
         if isinstance(error, urllib3.exceptions.TimeoutError):
             return TimeoutError(str(error) or type(error).__name__, request=request)
         if isinstance(error, urllib3.exceptions.MaxRetryError) and isinstance(

@@ -68,6 +68,15 @@ class SpecifierTestCase(unittest.TestCase):
         self.assertIs(spec_of(query(serialize=upper)).serialize, upper)
         self.assertIsNone(spec_of(query()).serialize)
 
+    def test_allow_slash(self) -> None:
+        """
+        Test that a path parameter records whether its value may span
+        several segments (off by default).
+        """
+        self.assertTrue(spec_of(path_param(allow_slash=True)).allow_slash)
+        self.assertFalse(spec_of(path_param()).allow_slash)
+        self.assertFalse(spec_of(query()).allow_slash)
+
     def test_default_handling(self) -> None:
         """
         Test that defaults and default factories reach the dataclass field.

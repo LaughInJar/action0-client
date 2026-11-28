@@ -8,11 +8,14 @@ from twisted.internet.defer import fail
 from twisted.internet.defer import succeed
 from twisted.internet.error import ConnectionLost
 from twisted.internet.error import DNSLookupError
+from twisted.internet.error import TCPTimedOutError
 from twisted.internet.task import Clock
 from twisted.internet.task import TaskStopped
 from twisted.python.failure import Failure
 from twisted.web.client import RedirectAgent
+from twisted.web.client import RequestTransmissionFailed
 from twisted.web.client import ResponseDone
+from twisted.web.client import ResponseFailed
 from twisted.web.http import PotentialDataLoss
 from twisted.web.http_headers import Headers as TwistedHeaders
 from twisted.web.iweb import UNKNOWN_LENGTH
@@ -169,6 +172,27 @@ class SendTestCase(unittest.TestCase):
         with self.assertRaises(TransportError) as caught:
             deferred_result(backend.send(Request("https://nope.example/")))
         self.assertIs(caught.exception.__cause__, original)
+
+    def test_transmission_and_response_failures_are_translated(self) -> None:
+        """
+        Test that a connection lost while the request is written
+        (``RequestTransmissionFailed``) is translated like one lost
+        while the response is read (``ResponseFailed``) — and that
+        either one wrapping a timeout becomes a TimeoutError.
+        """
+        for wrapper in (RequestTransmissionFailed, ResponseFailed):
+            with self.subTest(wrapper=wrapper.__name__):
+                lost = wrapper([Failure(ConnectionLost("reset"))])  # type: ignore[no-untyped-call]
+                backend = self.backend(Failure(lost))  # type: ignore[no-untyped-call]
+                with self.assertRaises(TransportError) as caught:
+                    deferred_result(backend.send(Request("https://api.example.com/")))
+                self.assertNotIsInstance(caught.exception, TimeoutError)
+                self.assertIs(caught.exception.__cause__, lost)
+
+                slow = wrapper([Failure(TCPTimedOutError())])  # type: ignore[no-untyped-call]
+                backend = self.backend(Failure(slow))  # type: ignore[no-untyped-call]
+                with self.assertRaises(TimeoutError):
+                    deferred_result(backend.send(Request("https://api.example.com/")))
 
     def test_timeout_via_the_clock(self) -> None:
         """
@@ -541,6 +565,30 @@ class SpooledBodyTestCase(unittest.TestCase):
         assert isinstance(response, Response)
         with response:
             self.assertEqual(response.body_bytes(), b"abc")
+
+    def test_preloaded_body_delimited_by_the_connection_end_is_complete(self) -> None:
+        """
+        Test the same in the default mode: ``readBody`` reports such a
+        body as a PartialDownloadError, which must not fail the send —
+        while a connection that is really lost still does.
+        """
+        fake = ManualTwistedResponse()
+        backend = TwistedBackend(agent=FakeAgent(fake), reactor=Clock())
+        sent = backend.send(Request("https://api.example.com/old-style"))
+        fake.data(b"hel")
+        fake.data(b"lo")
+        fake.end(PotentialDataLoss())
+        response = deferred_result(sent)
+        self.assertEqual(response.status, 200)
+        self.assertEqual(response.body_bytes(), b"hello")
+
+        fake = ManualTwistedResponse()
+        backend = TwistedBackend(agent=FakeAgent(fake), reactor=Clock())
+        sent = backend.send(Request("https://api.example.com/cut-off"))
+        fake.data(b"hel")
+        fake.end(ConnectionLost("gone"))
+        with self.assertRaises(TransportError):
+            deferred_result(sent)
 
     def test_timeout_while_spooling_aborts_the_connection(self) -> None:
         """

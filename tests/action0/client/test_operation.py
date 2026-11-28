@@ -359,6 +359,100 @@ class AsRequestTestCase(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "item_id"):
             Get().as_request()
 
+    def test_path_param_value_is_one_segment(self) -> None:
+        """
+        Test that a path parameter value is percent-encoded as ONE path
+        segment, wherever its placeholder is: neither a "/" nor a ";" in
+        it changes the shape of the path.
+        """
+
+        class Get(JsonOperation[Any]):
+            path = "/items/{item_id}/sub"
+            item_id: str = path_param()
+
+        cases = {
+            "a/b": "https://h/v2/items/a%2Fb/sub",
+            "../admin": "https://h/v2/items/..%2Fadmin/sub",
+            # ";" would start matrix parameters on servers that know them
+            "a;b=1": "https://h/v2/items/a%3Bb=1/sub",
+            "a?b#c": "https://h/v2/items/a%3Fb%23c/sub",
+            # an escape in the value is text, not an escape
+            "a%2Fb": "https://h/v2/items/a%252Fb/sub",
+            "x y": "https://h/v2/items/x%20y/sub",
+            "ä": "https://h/v2/items/%C3%A4/sub",
+            # what a segment may contain raw stays raw
+            "a:b@c,d+e": "https://h/v2/items/a:b@c,d+e/sub",
+        }
+        for value, expected in cases.items():
+            with self.subTest(value=value):
+                request = Get(item_id=value).as_request("https://h/v2")
+                self.assertEqual(request.url.as_str(), expected)
+
+    def test_path_param_value_in_the_last_segment(self) -> None:
+        """
+        Test the same for a placeholder that ends the path.
+        """
+
+        class Get(JsonOperation[Any]):
+            path = "/items/{item_id}"
+            item_id: str = path_param()
+
+        request = Get(item_id="a;b/c").as_request("https://h")
+        self.assertEqual(request.url.as_str(), "https://h/items/a%3Bb%2Fc")
+
+    def test_path_param_values_that_change_the_path_are_refused(self) -> None:
+        """
+        Test that an empty value, "." and ".." are refused: each would
+        address another endpoint than the template says.
+        """
+
+        class Delete(JsonOperation[Any]):
+            method = Method.DELETE
+            path = "/items/{item_id}"
+            item_id: str = path_param()
+
+        for value in ("", ".", ".."):
+            with self.subTest(value=value):
+                with self.assertRaisesRegex(ValueError, "item_id"):
+                    Delete(item_id=value).as_request("https://h")
+
+    def test_path_param_allow_slash_spans_segments(self) -> None:
+        """
+        Test that ``path_param(allow_slash=True)`` keeps the slashes of
+        the value as segment separators, encodes each segment on its own
+        and still refuses empty and dot segments.
+        """
+
+        class GetFile(JsonOperation[Any]):
+            path = "/repos/{repo}/contents/{file}"
+            repo: str = path_param()
+            file: str = path_param(allow_slash=True)
+
+        request = GetFile(repo="r", file="docs/a b/x;y.md").as_request("https://h/v2/")
+        self.assertEqual(request.url.as_str(), "https://h/v2/repos/r/contents/docs/a%20b/x%3By.md")
+
+        for value in ("docs/../secret", "/absolute", "a//b", "a/./b", "trailing/"):
+            with self.subTest(value=value):
+                with self.assertRaisesRegex(ValueError, "file"):
+                    GetFile(repo="r", file=value).as_request("https://h")
+
+    def test_path_template_literals_are_kept(self) -> None:
+        """
+        Test that the literal text of the template is encoded like any
+        path — its slashes and ";" are the template author's — and that
+        the base URL's own path, query and fragment survive the join.
+        """
+
+        class Cancel(JsonOperation[Any]):
+            path = "/a b/100%/{item_id}:cancel"
+            item_id: int = path_param()
+
+        self.assertEqual(
+            Cancel(item_id=5).as_request("https://h/p?k=v#f").url.as_str(),
+            "https://h/p/a%20b/100%25/5:cancel?k=v#f",
+        )
+        self.assertEqual(Cancel(item_id=5).as_request().url.as_str(), "/a%20b/100%25/5:cancel")
+
     def test_json_field_body(self) -> None:
         """
         Test the JSON object body assembled from json_field()s.
@@ -659,6 +753,25 @@ class ParseTestCase(unittest.TestCase):
         with self.assertRaises(APIError) as refused:
             operation.parse(Response(500, body="<html>busy</html>"))
         self.assertNotIsInstance(refused.exception, PayloadError)
+
+    def test_undecodable_bodies_raise_payload_errors(self) -> None:
+        """
+        Test that a body which cannot be decoded as text — invalid bytes
+        for its charset, or a charset Python does not know — is an
+        unusable payload as well, not a stray UnicodeDecodeError or
+        LookupError.
+        """
+        operation = SearchOperation(shelf="a", q="x")
+        responses = [
+            Response(200, body=b"\xff{}"),
+            Response(200, headers={"Content-Type": "application/json; charset=bogus"}, body=b"{}"),
+        ]
+        for response in responses:
+            with self.subTest(response=response):
+                with self.assertRaisesRegex(PayloadError, "cannot decode") as caught:
+                    operation.parse(response)
+                self.assertIs(caught.exception.response, response)
+                self.assertIsNotNone(caught.exception.__cause__)
 
     def test_load_json_produces_typed_results(self) -> None:
         """

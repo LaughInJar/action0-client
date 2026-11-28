@@ -288,6 +288,11 @@ def deferred_result(deferred: "Deferred[T]") -> T:
     testing Twisted code paths without running a reactor: the stub backend
     (and error cases of the real one) fire their Deferreds synchronously.
 
+    The Deferred keeps a value it fired with: callbacks added later
+    still get it, and the helper can be called again. A failure is taken
+    out of the Deferred (so that Twisted does not log it as unhandled)
+    and raised here, once.
+
     :param deferred: the fired Deferred to unwrap
     :return: the value the Deferred fired with
     :raises BaseException: the exception the Deferred failed with, if it
@@ -296,9 +301,24 @@ def deferred_result(deferred: "Deferred[T]") -> T:
     """
     from twisted.python.failure import Failure
 
+    if not deferred.called:
+        # nothing is attached: the Deferred is left as it is
+        raise AssertionError("the Deferred has not fired yet")
+
     results: list[Any] = []
-    deferred.addBoth(results.append)
+    looking = True
+
+    def look(result: Any) -> Any:
+        if not looking:
+            # fired after all (see below): none of this helper's business
+            return result
+        results.append(result)
+        return None if isinstance(result, Failure) else result
+
+    deferred.addBoth(look)
+    looking = False
     if not results:
+        # fired, but its chain waits for a Deferred a callback returned
         raise AssertionError("the Deferred has not fired yet")
     result = results[0]
     if isinstance(result, Failure):

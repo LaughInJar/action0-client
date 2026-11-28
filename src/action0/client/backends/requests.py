@@ -22,6 +22,7 @@ from ..options import BodyMode
 from ._body import CHUNK_SIZE
 from ._body import body_mode
 from ._body import deliver
+from ._headers import clean_headers
 
 DEFAULT_TIMEOUT = 30.0
 """The default total number of seconds to wait for connect + read."""
@@ -54,6 +55,10 @@ class RequestsBackend(BaseSyncBackend):
       :py:attr:`RequestOptions.body <action0.client.options.RequestOptions.body>`
       (see :py:class:`~action0.client.options.BodyMode`); ``stream=True``
       makes streaming this backend's default.
+    - The environment is honoured like by ``requests.get()``: proxies
+      and the CA bundle named by ``REQUESTS_CA_BUNDLE`` /
+      ``CURL_CA_BUNDLE`` apply, unless the session sets
+      ``trust_env = False``.
     - Multiple response header lines with the same name are preserved when
       urllib3's raw headers are available; requests itself would merge them.
     - Multiple *request* header lines with the same name are merged into
@@ -111,11 +116,18 @@ class RequestsBackend(BaseSyncBackend):
             )
         )
         mode = body_mode(request, self._stream)
+        # What Session.request() does between preparing and sending, and
+        # Session.send() alone does not: take the proxies and the CA
+        # bundle (REQUESTS_CA_BUNDLE / CURL_CA_BUNDLE) from the
+        # environment and merge them with the session's own settings.
+        settings = self._session.merge_environment_settings(
+            prepared.url or request.url.as_str(), {}, mode is not BodyMode.PRELOAD, None, None
+        )
         answer = self._session.send(
             prepared,
             timeout=self._timeout,
             allow_redirects=self._follow_redirects,
-            stream=mode is not BodyMode.PRELOAD,
+            **settings,
         )
         body: BodyTypes
         if mode is BodyMode.PRELOAD:
@@ -135,9 +147,9 @@ class RequestsBackend(BaseSyncBackend):
             headers=_response_headers(answer),
             body=body,
             reason=answer.reason,
-            http_version=_HTTP_VERSIONS.get(answer.raw.version, "HTTP/1.1")
-            if answer.raw is not None
-            else "HTTP/1.1",
+            # a transport adapter other than the HTTP one may hand over
+            # a raw object that knows no version (or none at all)
+            http_version=_HTTP_VERSIONS.get(getattr(answer.raw, "version", 11), "HTTP/1.1"),
             request=request,
         )
 
@@ -224,6 +236,6 @@ def _response_headers(answer: requests.Response) -> list[tuple[str, str]]:
     """
     raw = getattr(answer, "raw", None)
     raw_headers = getattr(raw, "headers", None)
-    if raw_headers is not None:
-        return list(raw_headers.items())
-    return list(answer.headers.items())
+    lines = raw_headers.items() if raw_headers is not None else answer.headers.items()
+    # urllib3 passes a folded value on as it was sent, line break included
+    return clean_headers(lines)

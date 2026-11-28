@@ -97,6 +97,20 @@ The lookups are `scheme`, `host`, `port`, `path`, `path__startswith`,
 `path__regex`, `params`, `headers`, `content`, `json` and `data`; a
 misspelled one is refused when the route is defined.
 
+Values in `params`, `headers` and `data` are spelled the way an
+operation puts them on the wire, so a route can be written with the
+values the application uses: `params={"active": True}` matches
+`?active=true`, an enum matches its value. A route that names the
+default port of its scheme (`https://api.example.com:443/...`,
+`port=443`) matches a request that leaves the port out, and the other
+way round.
+
+A lookup on the body (`content`, `json`, `data`) has to read it. A body
+that streams from a generator can be read only once, so the router
+replaces it on the request by the bytes it read: every route sees the
+same body, and so do the recorded call and — for a route that lets the
+request through — the backend.
+
 ### Answers
 
 ```python
@@ -129,6 +143,11 @@ mock.get("https://status.example.com/").pass_through()
 
 A route without an answer responds with an empty `200`. A sequence that
 is used up is an error, not a silent repeat.
+
+The message of an unmocked request shows its whole URL, including the
+values of query parameters that `repr()` hides as secrets (`key`,
+`token`, ...): in a test such a value may be the very reason no route
+matches.
 
 ### Assertions, and never reaching the network
 
@@ -270,11 +289,14 @@ print(health.call_count, len(backend.requests))
 
 A stub's router is private to that stub and never activated globally.
 While a `MockRouter` *is* active, it answers the stubs as well — one way
-of mocking for the whole test.
+of mocking for the whole test. On a stub's own router `pass_through()`
+means "answer from the script": there is no other backend behind a stub.
 
 {py:func}`~action0.client.testing.deferred_result` extracts the result of
 an already-fired `Deferred` (stubs and the router fire synchronously), so
-Twisted code paths test without a reactor.
+Twisted code paths test without a reactor. The Deferred keeps its value,
+so the helper can be called again and later callbacks still get it; a
+failure is raised once and taken out of the Deferred.
 
 ## Coming from respx
 

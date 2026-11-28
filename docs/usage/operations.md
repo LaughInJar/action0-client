@@ -141,6 +141,47 @@ A `serialize=` callable on any field overrides the value's serialization;
 `serialize_value` / `serialize_json_value` on the operation override it
 family-wide.
 
+A path parameter fills exactly one path segment, whatever its value
+contains: a `/` is sent as `%2F`, and a value that would change which
+endpoint is addressed — an empty one, `.` or `..` — is refused with a
+`ValueError` when the request is built. A value from an untrusted source
+can therefore not reach another endpoint than the one the operation
+declares. For a placeholder that is meant to span several segments (a
+file path, a Git ref like `heads/main`) say so with `allow_slash=True`:
+the value is split at its slashes and each part is one segment.
+
+```python
+from typing import Any
+
+from action0.client import JsonOperation
+from action0.client import path_param
+
+
+class GetLabel(JsonOperation[Any]):
+    path = "/repos/{repo}/labels/{name}"
+
+    repo: str = path_param()
+    name: str = path_param()
+
+
+class GetFile(JsonOperation[Any]):
+    path = "/repos/{repo}/contents/{file}"
+
+    repo: str = path_param()
+    file: str = path_param(allow_slash=True)  # may span several segments
+
+
+print(GetLabel(repo="demo", name="help wanted/urgent").as_request().url.as_str())
+# /repos/demo/labels/help%20wanted%2Furgent
+print(GetFile(repo="demo", file="docs/getting started.md").as_request().url.as_str())
+# /repos/demo/contents/docs/getting%20started.md
+try:
+    GetLabel(repo="demo", name="..").as_request()
+except ValueError as error:
+    print(error)
+# GetLabel: path parameter 'name' is '..' — an empty, '.' or '..' path segment would address a different path than the operation's template
+```
+
 Fields *without* a specifier follow the operation's `default_location` —
 query parameters by default. An API family whose endpoints all POST JSON
 can flip that once in a base class:

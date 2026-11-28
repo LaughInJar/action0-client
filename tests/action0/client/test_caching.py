@@ -467,6 +467,50 @@ class CacheKeyTestCase(unittest.TestCase):
         expected = hashlib.sha256("\n".join(lines).encode()).hexdigest()
         self.assertEqual(self.policy.key_for(request), expected)
 
+    def test_equivalent_spellings_of_a_url_share_a_key(self) -> None:
+        """
+        Test that the URL goes into the key normalized: percent escapes
+        in either spelling, a space as "%20" or "+", a default port, dot
+        segments and the case of scheme and host make no difference.
+        """
+        groups = [
+            ("https://h/%7Ex?q=a%20b", "https://h/~x?q=a+b", "https://h/%7ex?q=a+b"),
+            ("https://h:443/x", "https://h/x", "HTTPS://H/x"),
+            ("https://h/a/../b?c=1", "https://h/b?c=1", "https://h/./b?c=1"),
+            ("https://h", "https://h/"),
+        ]
+        for spellings in groups:
+            with self.subTest(spellings=spellings):
+                keys = {self.policy.key_for(Request(spelling)) for spelling in spellings}
+                self.assertEqual(len(keys), 1)
+
+    def test_different_urls_keep_different_keys(self) -> None:
+        """
+        Test what normalizing must not merge: an escaped "/" is not a
+        segment separator, the order of the parameters can matter, and
+        a value is case-sensitive.
+        """
+        pairs = [
+            ("https://h/a%2Fb", "https://h/a/b"),
+            ("https://h/x?a=1&b=2", "https://h/x?b=2&a=1"),
+            ("https://h/x?q=A", "https://h/x?q=a"),
+            ("https://h/x", "http://h/x"),
+        ]
+        for first, second in pairs:
+            with self.subTest(first=first, second=second):
+                self.assertNotEqual(
+                    self.policy.key_for(Request(first)), self.policy.key_for(Request(second))
+                )
+
+    def test_keying_leaves_the_request_url_alone(self) -> None:
+        """
+        Test that the request is sent as it was written: only the key
+        is normalized.
+        """
+        request = Request("https://h:443/%7Ex?q=a%20b")
+        self.policy.key_for(request)
+        self.assertEqual(request.url.as_str(), "https://h:443/%7Ex?q=a%20b")
+
     def test_body_is_part_of_the_key(self) -> None:
         """
         Test the fail-safe: two requests differing only in their body

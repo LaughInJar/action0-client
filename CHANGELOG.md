@@ -86,6 +86,10 @@ numbers follow [Semantic Versioning](https://semver.org/).
   safe to retry although its method is not idempotent (a `POST` search
   or translation endpoint), or unsafe although it is.
   `RetryPolicy.applies_to` honours it.
+- `path_param(allow_slash=True)` (and `FieldSpec.allow_slash`): a path
+  parameter whose value may span several path segments — a file path, a
+  Git ref like `heads/main`. Each part between the slashes is encoded as
+  one segment. See "Changed" for the new default.
 - `reserved_field_names()`: the names an operation field cannot use, for
   tools that generate operation classes.
 - `SyncBackendWrapper`, `AsyncBackendWrapper` and `DeferredBackendWrapper`:
@@ -171,15 +175,97 @@ numbers follow [Semantic Versioning](https://semver.org/).
   [action0-req](https://github.com/LaughInJar/action0-req/blob/main/CHANGELOG.md)
   and
   [action0-url](https://github.com/LaughInJar/action0-url/blob/main/CHANGELOG.md).
-  The requests of this library are built as before; in particular
   `Operation.as_request()` without a base URL still gives the path with
   its leading `/`.
+- A path parameter value now fills exactly one path segment. A `/` in it
+  is sent as `%2F` instead of adding a segment, and an empty value, `.`
+  and `..` are refused with a `ValueError` when the request is built.
+  Before, `item_id="../admin"` or `item_id=""` addressed a different
+  endpoint than the operation declares. A `;` is sent as `%3B` wherever
+  the placeholder is (action0-url 0.2 left it raw in all but the last
+  segment). Everything else is encoded as in 0.1.0. If a placeholder is
+  meant to take a value with slashes, declare it with
+  `path_param(allow_slash=True)`.
+- `RetryPolicy.applies_to` is `False` for a request whose body can be
+  read only once (an `IterableBody` / `AsyncIterableBody` over a
+  generator, a `FileBody` over a file object that is not seekable),
+  whatever its method or `retry_safe` says. Such a request used to be
+  sent again with an empty body; with action0-req 0.3.0 the second
+  attempt raised `RuntimeError` in place of the response or error of the
+  first.
+- The cache key is computed from the normalized URL: percent escapes in
+  their canonical form, a space as `+` in the query, no default port, no
+  dot segments. Equivalent spellings of a URL share one entry again
+  (action0-url 0.2 renders a URL as written, which had split them). Keys
+  of URLs that were written in that form — as every URL built by an
+  operation is — are unchanged; the key of a URL without a path
+  (`https://host`) now equals that of `https://host/`.
+- `APIClient` refuses a base URL that has a host but no scheme
+  (`//api.example.com/v2`) with a `ValueError`. action0-url 0.2 no
+  longer assumes `https` for it.
+- `UrllibBackend` sends a request with a body but without a
+  `Content-Type` as `application/octet-stream`. urllib's own default
+  labelled every such body `application/x-www-form-urlencoded`.
+- `MockRouter` lookups in `params`, `headers` and `data` spell booleans
+  and enums like an operation does (`True` matches `true`). The failure
+  messages show the whole URL of a request, including query parameter
+  values that `repr()` redacts.
 
 ### Fixed
 
 - `UrllibBackend` with a streamed body silently returned a truncated
   body when the connection ended before the announced `Content-Length`.
   It now raises `TransportError`, like the other backends.
+- A response header continued on the next line (an obsolete line fold),
+  or containing a NUL, made `UrllibBackend`, `Urllib3Backend` and
+  `RequestsBackend` fail with a bare `ValueError` since action0-req
+  0.3.0 validates header values. Such a value is now unfolded into one
+  line.
+- `LoggingHook` logged the request's secrets in its error line: the
+  message of an HTTP library's error often quotes the URL. The password
+  and the secret query parameter values of the request are replaced by
+  `***` there.
+- `repr(APIClient)` showed the password and secret query parameters of
+  the base URL.
+- `Urllib3Backend` reported a refused connection (and a host that
+  cannot be resolved) as `TimeoutError`. It is a plain `TransportError`.
+- `TwistedBackend` failed on a response whose body is delimited by the
+  end of the connection (no `Content-Length`, not chunked) in the
+  default body mode, with a `TransportError` that a retry policy then
+  retried. The body is returned, as in `SPOOL` mode and by the other
+  backends.
+- `TwistedBackend` did not translate `RequestTransmissionFailed` (the
+  connection lost while the request is written), so it was neither a
+  `TransportError` nor retried. A timeout wrapped in it or in
+  `ResponseFailed`, and a `TCPTimedOutError`, are a `TimeoutError`.
+- `JsonOperation.load` let a body that cannot be decoded as text
+  (invalid bytes, an unknown `charset`) escape as `UnicodeDecodeError`
+  or `LookupError`. It raises `PayloadError`.
+- `RequestsBackend` ignored `REQUESTS_CA_BUNDLE` / `CURL_CA_BUNDLE`, so
+  TLS verification failed where plain `requests` works. It also failed
+  on a transport adapter whose raw response has no `version`.
+- `UrllibBackend` did not translate a TLS error or an `OSError` such as
+  "No route to host" raised while a response is read.
+- Cancelling the Future that `ThreadPoolBackend.map` (and with it
+  `APIClient.send`) returns logged an `InvalidStateError` when the send
+  finished, and still ran the parse step. The result is now discarded
+  quietly, and a send that has not started is cancelled as well.
+- `RetryPolicy.delay_for` raised `OverflowError` for attempt numbers
+  beyond about 1000 instead of returning `max_backoff`.
+- `MockRouter`: a request body that can be read only once was consumed
+  by the first route with a body lookup, so a second such route raised
+  `RuntimeError` and a route that let the request through sent nothing.
+  The body is read once and kept on the request.
+- `MockRouter`: a route naming the default port of its scheme did not
+  match a request without a port; `path=` together with `path__regex=`
+  dropped the regex on a router with a `base_url`; a relative route URL
+  with `://` in its query was not joined to the `base_url`.
+- `MockRouter(block_network=True)`: `socket.connect_ex` on a local (unix
+  domain) socket raised or returned `None` instead of an error number.
+- `pass_through()` on a stub backend's own router recursed until
+  `RecursionError`. It answers from the stub's script.
+- `deferred_result` replaced the result of the Deferred with `None`, so
+  a second call (or a callback added later) got `None`.
 
 - The names an operation field cannot use are now derived from the
   operation base classes instead of being listed by hand. Besides
