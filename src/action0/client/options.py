@@ -93,7 +93,9 @@ class RequestOptions:
     :py:attr:`~action0.client.retry.RetryPolicy.methods` — for a ``POST``
     that only reads, like a search or translation endpoint. ``False``
     forbids them for a request whose method would be retried. ``None``
-    leaves the decision to the policy's method gate."""
+    leaves the decision to the policy's method gate. (A request whose
+    body can be read only once — a generator, say — is never sent
+    again, whatever is declared here.)"""
 
     cacheable: "bool | None" = None
     """Whether a caching backend may answer this request from its cache

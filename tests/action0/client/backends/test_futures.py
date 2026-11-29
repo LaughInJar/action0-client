@@ -1,6 +1,8 @@
+import threading
 import unittest
 from concurrent.futures import Future
 from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import wait
 from typing import Any
 
 from action0.client import APIClient
@@ -108,6 +110,64 @@ class ThreadPoolBackendTestCase(unittest.TestCase):
             future = client.send(Ping())
             with self.assertRaises(APIError):
                 future.result(timeout=5)
+
+    def test_cancelling_the_mapped_future_is_quiet(self) -> None:
+        """
+        Test that cancelling the Future of an operation while its send
+        is running neither logs an error when the send finishes nor
+        calls the mapped function for the discarded result.
+        """
+        release = threading.Event()
+        started = threading.Event()
+
+        def slow(request: Request) -> Response:
+            started.set()
+            release.wait(timeout=5)
+            return Response(200, body="{}")
+
+        parsed: list[Response] = []
+        with ThreadPoolBackend(StubBackend(slow)) as backend:
+            sent = backend.send(Request("https://example.com/"))
+            mapped = backend.map(sent, parsed.append)
+            self.assertTrue(started.wait(timeout=5))
+
+            self.assertTrue(mapped.cancel())
+            with self.assertNoLogs("concurrent.futures", level="ERROR"):
+                release.set()
+                sent.result(timeout=5)
+                wait([mapped], timeout=5)
+
+        self.assertTrue(mapped.cancelled())
+        self.assertEqual(parsed, [])
+
+    def test_cancelling_the_mapped_future_cancels_a_waiting_send(self) -> None:
+        """
+        Test that a send which has not started yet is cancelled along
+        with its mapped Future — and that a cancelled send cancels the
+        mapped Future.
+        """
+        release = threading.Event()
+
+        def blocked(request: Request) -> Response:
+            release.wait(timeout=5)
+            return Response(200)
+
+        inner = StubBackend(blocked)
+        with ThreadPoolBackend(inner, max_workers=1) as backend:
+            running = backend.send(Request("https://example.com/1"))
+            waiting = backend.send(Request("https://example.com/2"))
+            mapped = backend.map(waiting, lambda response: response.status)
+            self.assertTrue(mapped.cancel())
+            self.assertTrue(waiting.cancelled())
+
+            other = backend.send(Request("https://example.com/3"))
+            mapped_other = backend.map(other, lambda response: response.status)
+            self.assertTrue(other.cancel())
+            self.assertTrue(mapped_other.cancelled())
+
+            release.set()
+            running.result(timeout=5)
+        self.assertEqual(len(inner.requests), 1)
 
     def test_close_semantics(self) -> None:
         """

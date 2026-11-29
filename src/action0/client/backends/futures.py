@@ -99,6 +99,11 @@ class ThreadPoolBackend:
         failures (of the send or of ``fn``) propagate. The function runs
         via a done-callback, so no pool thread is spent waiting.
 
+        Cancelling the returned Future works as long as the send has not
+        finished: a send still waiting for a worker is cancelled with
+        it, a running one is left to finish and its result discarded
+        (``fn`` is not called for it).
+
         :param result: a Future as returned by :py:meth:`send`
         :param fn: the function to apply to the eventual value
         :return: a Future of the return value of ``fn``
@@ -108,6 +113,10 @@ class ThreadPoolBackend:
         def propagate(done: "Future[T]") -> None:
             if done.cancelled():
                 chained.cancel()
+            # From here on the chained Future can no longer be cancelled
+            # — or it was already, by the lines above or by the caller:
+            # then nobody waits for a result, and setting one would fail.
+            if not chained.set_running_or_notify_cancel():
                 return
             error = done.exception()
             if error is not None:
@@ -118,7 +127,14 @@ class ThreadPoolBackend:
             except BaseException as fn_error:  # noqa: BLE001 — must reach the Future
                 chained.set_exception(fn_error)
 
+        def give_up(mapped: "Future[S]") -> None:
+            # cancelling the mapped Future cancels the send as well, if
+            # that has not started yet (a running one cannot be stopped)
+            if mapped.cancelled():
+                result.cancel()
+
         result.add_done_callback(propagate)
+        chained.add_done_callback(give_up)
         return chained
 
     def close(self, wait: bool = True) -> None:

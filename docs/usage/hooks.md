@@ -29,6 +29,11 @@ backend.send(Request("https://api.example.com/health"))
 passwords and secret query parameters (`api_key`, `token`, `signature`,
 … — the names in `Request.secret_params`), which makes
 {py:class}`~action0.client.hooks.LoggingHook` safe for production logs.
+That includes the error line: the message of an HTTP library's error
+often quotes the URL, so the hook replaces the request's password and
+secret query parameter values by `***` there as well. Only the log line
+is scrubbed — the exception itself still carries the library's text, so
+treat `str(error)` of a `TransportError` like the URL it may contain.
 
 Custom hooks subclass {py:class}`~action0.client.hooks.Hook` and override
 what they need — `on_request` (may replace the request), `on_response`

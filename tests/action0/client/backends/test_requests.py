@@ -1,4 +1,6 @@
+import io
 import json
+import os
 import socket
 import threading
 import time
@@ -8,8 +10,10 @@ from http.server import ThreadingHTTPServer
 from typing import Any
 from typing import ClassVar
 from typing import Iterator
+from unittest import mock
 
 import requests
+from requests.adapters import BaseAdapter
 
 from action0.client import TimeoutError
 from action0.client import TransportError
@@ -37,6 +41,13 @@ class EchoHandler(BaseHTTPRequestHandler):
             time.sleep(0.5)
         if self.path.startswith("/status/"):
             self.send_response(int(self.path.rsplit("/", 1)[1]))
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        if self.path.startswith("/folded"):
+            self.send_response(200)
+            # a header continued on the next line (an obsolete line fold)
+            self.send_header("X-Folded", "first\r\n second")
             self.send_header("Content-Length", "0")
             self.end_headers()
             return
@@ -160,6 +171,18 @@ class RequestsBackendTestCase(unittest.TestCase):
         self.assertIsInstance(caught.exception.__cause__, requests.Timeout)
         self.assertIsNotNone(caught.exception.request)
 
+    def test_folded_response_header_is_unfolded(self) -> None:
+        """
+        Test that a response header continued on the next line arrives as
+        one line instead of failing the send (``Headers`` refuses line
+        breaks in a value).
+        """
+        with RequestsBackend() as backend:
+            response = backend.send(Request(f"{self.base_url}/folded"))
+
+        self.assertEqual(response.status, 200)
+        self.assertEqual(response.headers["X-Folded"], "first second")
+
     def test_connection_error_is_translated(self) -> None:
         """
         Test that a refused connection surfaces as TransportError.
@@ -172,6 +195,63 @@ class RequestsBackendTestCase(unittest.TestCase):
         with RequestsBackend(timeout=1) as backend:
             with self.assertRaises(TransportError):
                 backend.send(Request(f"http://127.0.0.1:{port}/"))
+
+    def test_environment_settings_reach_the_send(self) -> None:
+        """
+        Test that the CA bundle named in the environment is used, like
+        ``requests.get()`` does — and the session's own settings when
+        the session does not trust the environment.
+        """
+        # any existing file will do: the test server speaks plain HTTP
+        bundle = __file__
+        seen: list[dict[str, Any]] = []
+        real_send = requests.Session.send
+
+        def spy(session: requests.Session, prepared: Any, **kwargs: Any) -> requests.Response:
+            seen.append(kwargs)
+            return real_send(session, prepared, **kwargs)
+
+        with (
+            mock.patch.dict(os.environ, {"REQUESTS_CA_BUNDLE": bundle}),
+            mock.patch.object(requests.Session, "send", spy),
+        ):
+            with RequestsBackend() as backend:
+                backend.send(Request(f"{self.base_url}/"))
+
+            isolated = requests.Session()
+            isolated.trust_env = False
+            self.addCleanup(isolated.close)
+            RequestsBackend(isolated).send(Request(f"{self.base_url}/"))
+
+        self.assertEqual(seen[0]["verify"], bundle)
+        self.assertIs(seen[0]["stream"], False)
+        self.assertIs(seen[1]["verify"], True)
+
+    def test_a_raw_object_without_a_version_is_tolerated(self) -> None:
+        """
+        Test that a transport adapter whose raw response knows no HTTP
+        version (a file adapter, a test double) does not fail the send.
+        """
+
+        class Adapter(BaseAdapter):
+            def send(self, request: Any, *args: Any, **kwargs: Any) -> requests.Response:
+                answer = requests.Response()
+                answer.status_code = 200
+                answer.raw = io.BytesIO(b"from a file")
+                answer.request = request
+                return answer
+
+            def close(self) -> None:
+                pass
+
+        session = requests.Session()
+        self.addCleanup(session.close)
+        session.mount("file://", Adapter())
+
+        response = RequestsBackend(session).send(Request("file:///tmp/example"))
+
+        self.assertEqual(response.http_version, "HTTP/1.1")
+        self.assertEqual(response.body_bytes(), b"from a file")
 
     def test_streamed_response_body(self) -> None:
         """

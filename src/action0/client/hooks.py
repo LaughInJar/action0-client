@@ -5,6 +5,8 @@ import logging
 from action0.req import Request
 from action0.req import Response
 
+from ._redact import scrubbed
+
 
 class Hook:
     """
@@ -72,7 +74,10 @@ class LoggingHook(Hook):
     error. Requests and responses are logged via their ``repr()``, which
     redacts secret header values, passwords and secret query parameters
     (``api_key``, ``token``, … — ``Request.secret_params``) — safe for
-    production logs.
+    production logs. An error is logged via its ``repr()`` as well; its
+    message is the HTTP library's own and may repeat the URL, so the
+    password and the secret query parameter values of the request are
+    replaced by ``***`` there, too.
 
     Example::
 
@@ -130,12 +135,21 @@ class LoggingHook(Hook):
 
     def on_error(self, request: Request, error: BaseException, elapsed: float) -> None:
         """
-        Log the error with the request that caused it.
+        Log the error with the request that caused it. The error's text
+        is scrubbed of the secrets in the request's URL first: HTTP
+        libraries like to quote the URL in their messages, which would
+        put the secret next to its redacted copy.
 
         :param request: the request that was sent
         :param error: the (translated) error about to be raised
         :param elapsed: the seconds between sending and the failure
         """
+        if not self.logger.isEnabledFor(self.error_level):
+            return
         self.logger.log(
-            self.error_level, "!! %r for %r after %.0fms", error, request, elapsed * 1000
+            self.error_level,
+            "!! %s for %r after %.0fms",
+            scrubbed(repr(error), request),
+            request,
+            elapsed * 1000,
         )

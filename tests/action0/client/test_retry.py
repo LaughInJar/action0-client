@@ -1,5 +1,6 @@
 import datetime
 import email.utils
+import io
 import unittest
 from collections.abc import AsyncIterator
 from typing import Any
@@ -30,6 +31,27 @@ from action0.req import IterableBody
 from action0.req import Method
 from action0.req import Request
 from action0.req import Response
+from action0.req import SpooledBody
+from action0.req.body import BytesBody
+from action0.req.body import FileBody
+
+
+class _OneWay(io.RawIOBase):
+    """A readable file object that cannot be rewound, like a pipe."""
+
+    def __init__(self, data: bytes) -> None:
+        self._data = io.BytesIO(data)
+
+    def readable(self) -> bool:
+        return True
+
+    def readinto(self, buffer: Any, /) -> int:
+        return self._data.readinto(buffer)
+
+
+async def _async_chunks() -> AsyncIterator[bytes]:
+    """An async generator: a single-use source of body chunks."""
+    yield b"data"
 
 
 class Ping(JsonOperation[Any]):
@@ -134,6 +156,19 @@ class RetryPolicyTestCase(unittest.TestCase):
         hinted = Response(429, headers={"Retry-After": "7"})
         self.assertEqual(deaf.delay_for(1, hinted), 1.0)
 
+    def test_delay_is_capped_however_often_it_was_tried(self) -> None:
+        """
+        Test that an attempt number beyond what the exponential growth
+        fits into a float still gives the capped delay instead of an
+        OverflowError — and that no backoff stays no backoff.
+        """
+        patient = RetryPolicy(attempts=10**6, backoff=0.5, max_backoff=30.0, jitter=False)
+        self.assertEqual(patient.delay_for(1100), 30.0)
+        self.assertEqual(patient.delay_for(10**5), 30.0)
+
+        eager = RetryPolicy(attempts=10**6, backoff=0, jitter=False)
+        self.assertEqual(eager.delay_for(1100), 0.0)
+
     def test_method_gate(self) -> None:
         """
         Test that non-idempotent methods are not retried by default, but
@@ -150,6 +185,50 @@ class RetryPolicyTestCase(unittest.TestCase):
 
         anything = RetryPolicy(methods=None)
         self.assertTrue(anything.should_retry_response(post, transient, 1))
+
+    def test_single_use_bodies_are_never_retried(self) -> None:
+        """
+        Test that a request whose body can be read only once is not
+        retried — not even when it is declared safe to retry: the first
+        attempt has used the body up.
+        """
+        policy = RetryPolicy(methods=None)
+        unseekable = io.BufferedReader(_OneWay(b"data"))
+        once_only: list[Any] = [
+            IterableBody(iter([b"data"])),
+            IterableBody(chunk for chunk in [b"data"]),
+            AsyncIterableBody(_async_chunks()),
+            FileBody(unseekable),
+        ]
+        for body in once_only:
+            with self.subTest(body=body):
+                request = Request("https://example.com/", "PUT", body=body)
+                self.assertFalse(policy.applies_to(request))
+                RequestOptions(retry_safe=True).apply(request)
+                self.assertFalse(policy.applies_to(request))
+                self.assertFalse(policy.should_retry_response(request, Response(503), 1))
+                self.assertFalse(policy.should_retry_error(request, TransportError("x"), 1))
+
+    def test_bodies_that_can_be_read_again_are_retried(self) -> None:
+        """
+        Test that every body which is still there for a second attempt
+        leaves the decision to the method gate, as before.
+        """
+        policy = RetryPolicy()
+        again: list[Any] = [
+            None,
+            b"data",
+            "text",
+            BytesBody(b"data"),
+            IterableBody([b"da", b"ta"]),
+            FileBody(__file__),
+            FileBody(io.BytesIO(b"data")),
+            SpooledBody(),
+        ]
+        for body in again:
+            with self.subTest(body=body):
+                request = Request("https://example.com/", "PUT", body=body)
+                self.assertTrue(policy.applies_to(request))
 
     def test_attempt_budget(self) -> None:
         """
@@ -201,6 +280,22 @@ class RetryingSyncBackendTestCase(unittest.TestCase):
         self.assertEqual(response.body_str(), "ok")
         self.assertEqual(len(inner.requests), 3)
         self.assertEqual(slept, [1.0, 2.0])
+
+    def test_a_generator_body_is_sent_once(self) -> None:
+        """
+        Test the whole send: the retryable response to a request with a
+        single-use body is returned as it is, instead of a second
+        attempt failing on the body that is gone.
+        """
+        inner = StubBackend(Response(503), Response(200))
+        backend, slept = self.backend(inner, RetryPolicy(attempts=3, backoff=0))
+        body = IterableBody(chunk for chunk in [b"hello ", b"world"])
+
+        response = backend.send(Request("https://example.com/", "PUT", body=body))
+
+        self.assertEqual(response.status, 503)
+        self.assertEqual(len(inner.requests), 1)
+        self.assertEqual(slept, [])
 
     def test_exhausted_attempts_return_the_last_response(self) -> None:
         """

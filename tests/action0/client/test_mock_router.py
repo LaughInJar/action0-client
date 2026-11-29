@@ -1,6 +1,11 @@
 import asyncio
+import errno
+import os
+import shutil
 import socket
+import tempfile
 import unittest
+from enum import Enum
 from typing import Any
 
 from action0.client import APIClient
@@ -18,10 +23,12 @@ from action0.client.caching import CachingSyncBackend
 from action0.client.retry import RetryingSyncBackend
 from action0.client.testing import AsyncStubBackend
 from action0.client.testing import ChunkedBody
+from action0.client.testing import DeferredStubBackend
 from action0.client.testing import MockRouter
 from action0.client.testing import NetworkBlockedError
 from action0.client.testing import StubBackend
 from action0.client.testing import UnmockedRequestError
+from action0.client.testing import deferred_result
 from action0.req import AsyncIterableBody
 from action0.req import IterableBody
 from action0.req import Request
@@ -175,6 +182,64 @@ class MatchingTestCase(RouterTestCase):
         self.assertEqual(self.status(f"{API}/form", "POST", body="b=x&a=1&b=y"), 203)
         self.assertEqual(self.status(f"{API}/form", "POST", body="a=1"), 0)
 
+    def test_a_streamed_body_is_read_once_for_all_routes(self) -> None:
+        """
+        Test that a request body which can be read only once (a
+        generator) is still there for the second route that looks at
+        it, and for the recorded call.
+        """
+        self.mock.post("/json", json={"a": 1}).respond(201)
+        second = self.mock.post("/json", json={"a": 2}).respond(202)
+        body = IterableBody(chunk for chunk in [b'{"a"', b": 2}"])
+
+        self.assertEqual(self.status(f"{API}/json", "POST", body=body), 202)
+        self.assertEqual(second.calls.last.request.body_bytes(), b'{"a": 2}')
+
+    def test_a_streamed_body_survives_being_let_through(self) -> None:
+        """
+        Test that the backend still has a body to send when a route that
+        matched on the (single-use) body lets the request through.
+        """
+        stub = StubBackend(lambda request: Response(200, body=request.body_bytes()))
+        with MockRouter(assert_all_called=False) as mock:
+            mock.post("/upload", content=b"payload").pass_through()
+            body = IterableBody(iter([b"pay", b"load"]))
+            response = stub.send(Request(f"{API}/upload", "POST", body=body))
+        self.assertEqual(response.body_bytes(), b"payload")
+
+    def test_lookup_values_are_spelled_like_on_the_wire(self) -> None:
+        """
+        Test that a route can be written with the values the application
+        uses: a boolean matches the "true" an operation sends, an enum
+        its value.
+        """
+
+        class Color(Enum):
+            RED = "red"
+
+        self.mock.get("/items", params={"active": True, "color": Color.RED}).respond(201)
+        self.mock.post("/form", data={"keep": False, "n": 2}).respond(202)
+        self.mock.get("/flag", headers={"X-Dry-Run": True}).respond(203)
+        self.assertEqual(self.status(f"{API}/items?active=true&color=red"), 201)
+        self.assertEqual(self.status(f"{API}/items?active=True&color=red"), 0)
+        self.assertEqual(self.status(f"{API}/form", "POST", body="keep=false&n=2"), 202)
+        self.assertEqual(self.status(f"{API}/flag", headers={"X-Dry-Run": "true"}), 203)
+
+    def test_a_default_port_matches_written_out_or_not(self) -> None:
+        """
+        Test that a route naming the scheme's default port matches a
+        request that leaves it out, and the other way round — but no
+        other port.
+        """
+        self.mock.get("https://api.example.com:443/x").respond(201)
+        self.mock.get("http://api.example.com/y", port=80).respond(202)
+        self.assertEqual(self.status("https://api.example.com/x"), 201)
+        self.assertEqual(self.status("https://api.example.com:443/x"), 201)
+        self.assertEqual(self.status("https://api.example.com:8443/x"), 0)
+        self.assertEqual(self.status("http://api.example.com/y"), 202)
+        self.assertEqual(self.status("http://api.example.com:80/y"), 202)
+        self.assertEqual(self.status("http://api.example.com:8080/y"), 0)
+
     def test_first_matching_route_answers(self) -> None:
         """
         Test that routes are tried in the order they were added.
@@ -198,6 +263,34 @@ class MatchingTestCase(RouterTestCase):
             self.assertEqual(self.status(f"{API}/items"), 201)
             self.assertEqual(self.status(f"{API}/health"), 202)
             self.assertEqual(self.status("https://other.example.com/items"), 0)
+            mock.reset()
+
+    def test_base_url_keeps_a_path_regex(self) -> None:
+        """
+        Test that on a router with a base URL a route given ``path=``
+        and ``path__regex=`` checks both.
+        """
+        mock = MockRouter(base_url=f"{API}/v1", assert_all_called=False)
+        mock.get(path="/items/{item_id}", path__regex=r".*/\d+").respond(201)
+        with mock:
+            self.assertEqual(self.status(f"{API}/v1/items/7"), 201)
+            self.assertEqual(self.status(f"{API}/v1/items/seven"), 0)
+            mock.reset()
+
+    def test_base_url_applies_to_a_path_with_a_url_in_its_query(self) -> None:
+        """
+        Test that a relative route URL stays relative to the base URL
+        when its query contains "://".
+        """
+        mock = MockRouter(base_url=f"{API}/v1", assert_all_called=False)
+        mock.get("/redirect?to=https://other.example.com/").respond(201)
+        mock.get("//cdn.example.com/asset").respond(202)
+        with mock:
+            url = f"{API}/v1/redirect?to=https://other.example.com/"
+            self.assertEqual(self.status(url), 201)
+            self.assertEqual(self.status("https://other.example.com/redirect"), 0)
+            # a scheme-relative URL names its own host
+            self.assertEqual(self.status("https://cdn.example.com/asset"), 202)
             mock.reset()
 
     def test_unknown_lookup_is_refused(self) -> None:
@@ -480,6 +573,38 @@ class AssertionTestCase(RouterTestCase):
         self.mock.reset()
         self.assertEqual((route.call_count, self.mock.calls.call_count), (0, 0))
         self.assertEqual(self.send(get(f"{API}/x")).status, 201)
+
+
+class FailureMessageTestCase(RouterTestCase):
+    """
+    tests for what the router says about a request it cannot answer
+    """
+
+    def test_unmatched_request_is_shown_with_its_whole_url(self) -> None:
+        """
+        Test that the message shows the values of query parameters that
+        ``repr()`` would hide as secrets: in a test they may be the
+        reason why no route matches.
+        """
+        self.mock.get("/items", params={"key": "abc"}).respond(200)
+
+        with self.assertRaises(UnmockedRequestError) as caught:
+            self.send(get(f"{API}/items?key=abd"))
+
+        self.assertIn(f"Request(GET {API}/items?key=abd) is not mocked", str(caught.exception))
+        self.mock.stop()
+        with self.assertRaisesRegex(UnmockedRequestError, "key=abd"):
+            self.mock.assert_all_mocked()
+
+    def test_used_up_sequence_shows_the_whole_url(self) -> None:
+        """
+        Test the same for a route whose answers ran out.
+        """
+        self.mock.get("/items").mock(side_effect=[Response(200)])
+        self.send(get(f"{API}/items?token=t1"))
+
+        with self.assertRaisesRegex(UnmockedRequestError, r"token=t2\) matched the route"):
+            self.send(get(f"{API}/items?token=t2"))
 
 
 class ActivationTestCase(unittest.TestCase):
@@ -811,6 +936,39 @@ class BlockNetworkTestCase(unittest.TestCase):
                 with self.assertRaisesRegex(TransportError, "block_network=True"):
                     backend.send(get(url))
 
+    @unittest.skipUnless(hasattr(socket, "AF_UNIX"), "needs unix domain sockets")
+    def test_local_sockets_keep_their_connect_ex(self) -> None:
+        """
+        Test that ``connect_ex`` on a local socket still answers with an
+        error number (0 for success) instead of raising or returning
+        ``None`` — only network sockets are blocked.
+        """
+        directory = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, directory)
+        path = os.path.join(directory, "listening.sock")
+        listener = socket.socket(socket.AF_UNIX)
+        self.addCleanup(listener.close)
+        listener.bind(path)
+        listener.listen(1)
+
+        with MockRouter(block_network=True):
+            with socket.socket(socket.AF_UNIX) as client:
+                self.assertEqual(client.connect_ex(path), 0)
+            with socket.socket(socket.AF_UNIX) as client:
+                missing = os.path.join(directory, "missing.sock")
+                self.assertEqual(client.connect_ex(missing), errno.ENOENT)
+
+    def test_network_sockets_are_refused_by_connect_ex(self) -> None:
+        """
+        Test that ``connect_ex`` to a network address is refused like
+        ``connect``.
+        """
+        with self.assertRaisesRegex(NetworkBlockedError, "went around the router"):
+            with MockRouter(block_network=True):
+                with socket.socket() as client:
+                    with self.assertRaises(NetworkBlockedError):
+                        client.connect_ex(self.address)
+
     def test_unblocked_by_default(self) -> None:
         """
         Test that a plain router leaves sockets alone.
@@ -837,6 +995,29 @@ class StubRouterTestCase(unittest.TestCase):
         self.assertEqual([request.url.path for request in backend.requests], ["/health", "/other"])
         self.assertEqual(repr(backend), "StubBackend(2 requests)")
         self.assertIsNone(backend_module._mock)  # a stub's router is private
+
+    def test_pass_through_on_a_stub_means_the_script(self) -> None:
+        """
+        Test that a route letting requests through on a stub's own
+        router hands them to the script (there is no other backend
+        behind a stub) — for all three stubs — and records the call.
+        """
+        backend = StubBackend(Response(201))
+        route = backend.router.get("/through").pass_through()
+        self.assertEqual(backend.send(get(f"{API}/through")).status, 201)
+        self.assertEqual(route.call_count, 1)
+
+        deferred_backend = DeferredStubBackend(Response(202))
+        deferred_backend.router.get("/through").pass_through()
+        sent = deferred_backend.send(get(f"{API}/through"))
+        self.assertEqual(deferred_result(sent).status, 202)
+
+        async def run() -> int:
+            async_backend = AsyncStubBackend(Response(203))
+            async_backend.router.get("/through").pass_through()
+            return (await async_backend.send(get(f"{API}/through"))).status
+
+        self.assertEqual(asyncio.run(run()), 203)
 
     def test_scripted_body_follows_the_requested_mode(self) -> None:
         """

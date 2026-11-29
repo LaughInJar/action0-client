@@ -40,6 +40,13 @@ class EchoHandler(BaseHTTPRequestHandler):
             self.send_header("Content-Length", "0")
             self.end_headers()
             return
+        if self.path.startswith("/folded"):
+            self.send_response(200)
+            # a header continued on the next line (an obsolete line fold)
+            self.send_header("X-Folded", "first\r\n second")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
         if self.path.startswith("/redirect"):
             self.send_response(302)
             self.send_header("Location", "/target")
@@ -186,6 +193,18 @@ class Urllib3BackendTestCase(unittest.TestCase):
             with self.assertRaises(TimeoutError):
                 backend.send(Request(f"{self.base_url}/slow"))
 
+    def test_folded_response_header_is_unfolded(self) -> None:
+        """
+        Test that a response header continued on the next line arrives as
+        one line instead of failing the send (``Headers`` refuses line
+        breaks in a value).
+        """
+        with Urllib3Backend() as backend:
+            response = backend.send(Request(f"{self.base_url}/folded"))
+
+        self.assertEqual(response.status, 200)
+        self.assertEqual(response.headers["X-Folded"], "first second")
+
     def test_connection_error_is_translated(self) -> None:
         """
         Test that a refused connection surfaces as TransportError.
@@ -196,8 +215,17 @@ class Urllib3BackendTestCase(unittest.TestCase):
             port = probe.getsockname()[1]
 
         with Urllib3Backend(timeout=1, retries=False) as backend:
-            with self.assertRaises(TransportError):
+            with self.assertRaises(TransportError) as caught:
                 backend.send(Request(f"http://127.0.0.1:{port}/"))
+        # urllib3 derives NewConnectionError from its connect timeout
+        self.assertNotIsInstance(caught.exception, TimeoutError)
+
+        # the same wrapped in a MaxRetryError, once urllib3's retries ran out
+        with Urllib3Backend(timeout=1, retries=urllib3.Retry(1, backoff_factor=0)) as backend:
+            with self.assertRaises(TransportError) as caught:
+                backend.send(Request(f"http://127.0.0.1:{port}/"))
+        self.assertNotIsInstance(caught.exception, TimeoutError)
+        self.assertIn("refused", str(caught.exception))
 
     def test_close_semantics(self) -> None:
         """

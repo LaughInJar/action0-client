@@ -71,6 +71,15 @@ print(len(inner.requests))  # the POST was sent twice
 being retried although its method would allow it. The attempt budget
 and the list of retryable statuses and errors still apply either way.
 
+One kind of request is never retried, whatever its method or its
+`retry_safe` says: one whose body can be read only once — an
+`IterableBody` or `AsyncIterableBody` over a generator, a `FileBody`
+over a file object that cannot be rewound. The first attempt has used
+the body up, so its outcome (the retryable response, or the transport
+error) is handed on as it is. To have an upload retried, give it a body
+that can be read again: bytes, a list of chunks, a `FileBody` with a
+path, or a `SpooledBody`.
+
 ## Retrying responses that cannot be parsed
 
 A status check does not catch everything: a gateway that answers `200`

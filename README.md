@@ -129,6 +129,12 @@ class GetItem(JsonOperation[Item]):
         return Item(id=data["id"], name=data["name"])
 ```
 
+A path parameter fills exactly one path segment: a `/` in its value is
+sent as `%2F`, and an empty value, `.` or `..` is refused, so a value from
+an untrusted source cannot reach another endpoint.
+`path_param(allow_slash=True)` is for placeholders that are meant to span
+several segments, like a file path.
+
 `APIClient` binds backend + base URL + default headers and runs the whole
 pipeline — request building, send, status check, parsing — with the
 result type following operation *and* backend (checked by mypy strict,

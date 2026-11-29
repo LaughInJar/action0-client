@@ -8,6 +8,7 @@ For anything demanding (connection pooling, retries, cookies, proxies
 beyond the environment defaults), prefer the requests or httpx backend.
 """
 
+import errno
 import http.client
 import socket
 import urllib.error
@@ -16,6 +17,7 @@ from typing import Any
 from typing import Iterable
 from typing import Iterator
 
+from action0.req import Header
 from action0.req import Request
 from action0.req import Response
 from action0.req.body import BodyTypes
@@ -28,6 +30,7 @@ from ..options import BodyMode
 from ._body import CHUNK_SIZE
 from ._body import body_mode
 from ._body import deliver
+from ._headers import clean_headers
 
 DEFAULT_TIMEOUT = 30.0
 """The default number of seconds to wait for the connection and each
@@ -35,6 +38,29 @@ socket operation."""
 
 # http.client reports the HTTP version of the response as an int
 _HTTP_VERSIONS = {9: "HTTP/0.9", 10: "HTTP/1.0", 11: "HTTP/1.1"}
+
+# TLS failures while a response is read arrive bare, not wrapped in a
+# URLError like the ones while connecting
+_SSL_ERRORS: tuple[type[BaseException], ...]
+try:
+    import ssl
+
+    _SSL_ERRORS = (ssl.SSLError,)
+except ImportError:  # pragma: no cover — a Python built without OpenSSL
+    _SSL_ERRORS = ()
+
+# The network failures Python has no exception class of their own for:
+# they arrive as a plain OSError with one of these error numbers. (Every
+# other OSError is left alone — it may as well come from reading the
+# file behind a request body.)
+_NETWORK_ERRNOS = frozenset(
+    number
+    for number in (
+        getattr(errno, name, None)
+        for name in ("ENETDOWN", "ENETUNREACH", "ENETRESET", "EHOSTDOWN", "EHOSTUNREACH")
+    )
+    if number is not None
+)
 
 
 class _NoRedirects(urllib.request.HTTPRedirectHandler):
@@ -81,6 +107,10 @@ class UrllibBackend(BaseSyncBackend):
     - Multiple *request* header lines are merged into one comma-separated
       line, and urllib normalizes request header casing (``X-Api-key``
       style) — semantically equivalent per RFC 9110.
+    - A request with a body but without a ``Content-Type`` is sent as
+      ``application/octet-stream``. The other backends send no
+      ``Content-Type`` then; urllib cannot, and would label the body as
+      an HTML form (``application/x-www-form-urlencoded``) instead.
     """
 
     def __init__(
@@ -149,8 +179,9 @@ class UrllibBackend(BaseSyncBackend):
         assert status is not None  # always set for HTTP responses
         return Response(
             status,
-            # Message.items() keeps multiple lines per field intact
-            headers=answer.headers.items(),
+            # Message.items() keeps multiple lines per field intact — and
+            # a folded value as it was sent, line break included
+            headers=clean_headers(answer.headers.items()),
             body=body,
             reason=answer.reason if isinstance(answer.reason, str) else None,
             http_version=_HTTP_VERSIONS.get(getattr(answer, "version", 11), "HTTP/1.1"),
@@ -174,7 +205,9 @@ class UrllibBackend(BaseSyncBackend):
             if isinstance(error.reason, socket.timeout):
                 return TimeoutError(str(error.reason) or "timed out", request=request)
             return TransportError(str(error.reason), request=request)
-        if isinstance(error, (http.client.HTTPException, ConnectionError)):
+        if isinstance(error, (http.client.HTTPException, ConnectionError, *_SSL_ERRORS)):
+            return TransportError(str(error) or type(error).__name__, request=request)
+        if isinstance(error, OSError) and error.errno in _NETWORK_ERRNOS:
             return TransportError(str(error) or type(error).__name__, request=request)
         return error
 
@@ -234,12 +267,20 @@ def _merged_headers(request: Request) -> dict[str, str]:
     """
     The request headers as the mapping urllib wants: multiple lines of
     one field are merged into a single comma-separated value (RFC 9110
-    list syntax).
+    list syntax). A request with a body but without a ``Content-Type``
+    gets ``application/octet-stream``, see below.
 
     :param request: the request whose headers to convert
     :return: the headers as a plain dictionary
     """
-    return {name: ", ".join(values) for name, values in request.headers.as_dict().items()}
+    headers = {name: ", ".join(values) for name, values in request.headers.as_dict().items()}
+    if request.body is not None and Header.CONTENT_TYPE not in request.headers:
+        # urllib labels every body without a Content-Type as an HTML form
+        # ("application/x-www-form-urlencoded") and offers no way to send
+        # none. This is the label that says the same as none: just bytes
+        # (RFC 9110, section 8.3).
+        headers[Header.CONTENT_TYPE] = "application/octet-stream"
+    return headers
 
 
 def _request_data(request: Request) -> "bytes | Iterator[bytes] | None":

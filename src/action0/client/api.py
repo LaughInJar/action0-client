@@ -22,6 +22,7 @@ from action0.url import Url
 
 from ._parse import PARSE_KEY
 from ._parse import ParseOnce
+from ._redact import redacted_url
 from .backend import Backend
 from .backend import BackendT_co
 from .operation import Operation
@@ -109,13 +110,22 @@ class APIClient(Generic[BackendT_co]):
                         protocol, whatever its execution model
         :param base_url: the URL the operations' paths are appended to,
                          e.g. ``"https://api.example.com/v2"`` (a given
-                         ``Url`` instance is copied)
+                         ``Url`` instance is copied). A URL with a host
+                         needs its scheme: ``"//api.example.com/v2"`` is
+                         refused
         :param headers: default header lines added to every request that
                         does not set them itself — the typical place for
                         ``Authorization`` and friends
+        :raises ValueError: if the base URL names a host without a scheme
         """
         self._backend = backend
         self.base_url = Url(base_url) if isinstance(base_url, str) else base_url.copy()
+        if self.base_url.hostname is not None and not self.base_url.scheme:
+            # "//api.example.com/v2": no backend can send to that
+            raise ValueError(
+                f"the base URL {redacted_url(self.base_url)!r} has a host but no scheme"
+                ' — write it out, e.g. "https://api.example.com/v2"'
+            )
         """The URL every operation path is appended to."""
         self.headers = Headers(headers)
         """The default headers, added to requests that don't set them."""
@@ -212,5 +222,8 @@ class APIClient(Generic[BackendT_co]):
         """
         :return: the client with its base URL and backend, e.g.
                  ``APIClient(https://api.example.com/v1 via StubBackend())``
+                 — a password and secret query parameters in the base
+                 URL are shown as ``***``, like in the ``repr()`` of a
+                 request
         """
-        return f"{self.__class__.__name__}({self.base_url.as_str()} via {self._backend!r})"
+        return f"{self.__class__.__name__}({redacted_url(self.base_url)} via {self._backend!r})"

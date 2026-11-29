@@ -25,6 +25,7 @@ does not retry in lockstep — and honor a ``Retry-After`` response header
 import contextlib
 import datetime
 import email.utils
+import math
 import random
 import time
 from dataclasses import dataclass
@@ -38,6 +39,9 @@ from typing import cast
 from action0.req import Header
 from action0.req import Request
 from action0.req import Response
+from action0.req.body import AsyncIterableBody
+from action0.req.body import FileBody
+from action0.req.body import IterableBody
 
 from ._parse import parse_failure
 from .backend import Backend
@@ -56,6 +60,33 @@ if TYPE_CHECKING:
 IDEMPOTENT_METHODS = frozenset({"GET", "HEAD", "OPTIONS", "TRACE", "PUT", "DELETE"})
 """The HTTP methods that are safe to repeat per :rfc:`9110` — the default
 method gate of :py:class:`RetryPolicy`."""
+
+
+def _can_be_sent_again(body: object) -> bool:
+    """
+    Whether a request body is still there for a second attempt. A body
+    in memory, a file given by its path and a spooled body are; a body
+    that streams from a generator (or any other single-use iterator), or
+    from a file object that cannot be rewound, is used up by the first
+    attempt.
+
+    action0-req has no public way to ask a producer, so this looks at
+    the two shipped producers that can be single-use. A producer class
+    of the application's own is taken to be readable again — it was
+    always sent again, and only its author knows.
+
+    :param body: the body of the request
+    :return: ``False`` if the body is known to be readable once only
+    """
+    if isinstance(body, (IterableBody, AsyncIterableBody)):
+        # set by the body for a source that is an iterator
+        return not getattr(body, "_single_use", False)
+    if isinstance(body, FileBody):
+        # an open file (as opposed to a path, which is reopened for
+        # every read) is rewound for every read — if it can be
+        file = getattr(body, "_file", None)
+        return file is None or bool(file.seekable())
+    return True
 
 
 def _retry_after_seconds(response: Response) -> "float | None":
@@ -171,7 +202,14 @@ class RetryPolicy:
             hinted = _retry_after_seconds(response)
             if hinted is not None:
                 return min(self.max_backoff, hinted)
-        delay = min(self.max_backoff, self.backoff * self.multiplier ** (attempt - 1))
+        try:
+            growth = self.multiplier ** (attempt - 1)
+        except OverflowError:
+            # beyond what a float can hold (attempt 1025 with the default
+            # multiplier): the cap applies all the more
+            growth = math.inf
+        # (no backoff stays no backoff: 0 * inf would not be a number)
+        delay = min(self.max_backoff, self.backoff * growth) if self.backoff else 0.0
         if self.jitter:
             delay *= self.rng()
         return delay
@@ -184,9 +222,19 @@ class RetryPolicy:
         or ``False`` — is taken at its word; otherwise its method decides
         (see :py:attr:`methods`).
 
+        One thing overrides both: a request whose body can be read only
+        once — an ``IterableBody`` or ``AsyncIterableBody`` over a
+        generator, a ``FileBody`` over a file object that is not
+        seekable — is never retried. The first attempt has used the
+        body up, there is nothing left to send. Give such a request a
+        body that can be read again (bytes, a list of chunks, a
+        ``FileBody`` with a path, a ``SpooledBody``) to have it retried.
+
         :param request: the request being sent
         :return: whether retrying is allowed for this request
         """
+        if not _can_be_sent_again(request.body):
+            return False
         declared = RequestOptions.of(request).retry_safe
         if declared is not None:
             return declared

@@ -26,6 +26,7 @@ from collections.abc import Iterable
 from collections.abc import Iterator
 from collections.abc import Mapping
 from dataclasses import dataclass
+from enum import Enum
 from typing import TYPE_CHECKING
 from typing import Any
 from urllib.parse import parse_qsl
@@ -241,12 +242,37 @@ class CallList(list[Call]):
             raise AssertionError(f"expected no call, there were {len(self)}")
 
 
+# how an absolute URL starts: with a scheme and "//", or (scheme-relative)
+# with the "//" alone
+_ABSOLUTE_RE = re.compile(r"(?:[A-Za-z][A-Za-z0-9+.\-]*:)?//")
+
+# the ports that need not be written out
+_DEFAULT_PORTS = {"http": 80, "https": 443}
+
+
+def _wire(value: Any) -> str:
+    """
+    A lookup value the way an operation puts it on the wire, so that a
+    route can be written with the values the application code uses:
+    booleans as ``true`` / ``false``, enums as their value.
+
+    :param value: the value given in ``params=``, ``data=`` or ``headers=``
+    :return: its text in a request
+    """
+    if isinstance(value, Enum):
+        return _wire(value.value)
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    return str(value)
+
+
 def _pairs(value: Any) -> "list[tuple[str, str]]":
     """
     Normalize query or form parameters to a list of string pairs.
 
     :param value: a mapping (values may be lists for repeated names), a
-                  sequence of pairs, or a query string
+                  sequence of pairs, or a query string; values are
+                  spelled like :py:func:`_wire` says
     :return: the name/value pairs
     """
     if isinstance(value, (str, bytes)):
@@ -256,7 +282,7 @@ def _pairs(value: Any) -> "list[tuple[str, str]]":
     pairs: "list[tuple[str, str]]" = []
     for name, entry in items:
         entries = entry if isinstance(entry, (list, tuple)) else [entry]
-        pairs.extend((str(name), str(single)) for single in entries)
+        pairs.extend((str(name), _wire(single)) for single in entries)
     return pairs
 
 
@@ -330,11 +356,12 @@ class _Pattern:
 
         if url is not None:
             self._apply_url(url, base_url)
-        elif base_url is not None and "path" in lookups:
-            self._apply_url(lookups["path"], base_url)
-            return
         if "path" in lookups:
-            self._apply_path(lookups["path"])
+            if url is None and base_url is not None:
+                # the path is relative to the router's base URL
+                self._apply_url(lookups["path"], base_url)
+            else:
+                self._apply_path(lookups["path"])
         if "path__regex" in lookups:
             regex = lookups["path__regex"]
             self.path_regex = re.compile(regex) if isinstance(regex, str) else regex
@@ -356,7 +383,9 @@ class _Pattern:
         :param url: the URL or path given to the route
         :param base_url: the router's base URL for a relative ``url``
         """
-        if base_url is not None and "://" not in url:
+        # relative is what does not START like a URL; a "://" further
+        # in ("/redirect?to=https://other/") is part of the query
+        if base_url is not None and _ABSOLUTE_RE.match(url) is None:
             url = base_url.rstrip("/") + "/" + url.lstrip("/")
         parts = urlsplit(url)
         if parts.scheme:
@@ -400,8 +429,11 @@ class _Pattern:
             return None
         if self.host is not None and (url.hostname or "").lower() != self.host:
             return None
-        if self.port is not None and url.port != self.port:
-            return None
+        if self.port is not None:
+            # "https://host:443/" and "https://host/" are the same place
+            port = url.port if url.port is not None else _DEFAULT_PORTS.get(url.scheme)
+            if port != self.port:
+                return None
         path = url.path or "/"
         if self.path is not None and path != self.path:
             return None
@@ -426,15 +458,15 @@ class _Pattern:
     def _body_matches(self, request: Request) -> bool:
         """
         Compare the request body, if the pattern says anything about it.
-        Reading the body of a request with a streaming producer consumes
-        it — only patterns with a body lookup do that.
+        Only patterns with a body lookup read the body (see
+        :py:func:`_read_body` for what that does to a streamed one).
 
         :param request: the request to check
         :return: whether the body matches
         """
         if self.content is None and self.json is _UNSET and self.data is None:
             return True
-        body = request.body_bytes() or b""
+        body = _read_body(request)
         if self.content is not None and body != self.content:
             return False
         if self.json is not _UNSET:
@@ -451,6 +483,39 @@ class _Pattern:
             if sent != self.data:
                 return False
         return True
+
+
+def _read_body(request: Request) -> bytes:
+    """
+    The body of a request, for comparing it with what a route expects.
+
+    A producer body is read ONCE and then replaced on the request by the
+    bytes it delivered: a body that streams from a generator can be read
+    a single time, and it is needed again — by the next route that looks
+    at the body, in the recorded call, and by the real backend if the
+    route lets the request through.
+
+    :param request: the request; its body is replaced if it is a producer
+    :return: the body, ``b""`` if the request has none
+    """
+    if request.body is None or isinstance(request.body, (bytes, str)):
+        return request.body_bytes() or b""
+    data = request.body_bytes() or b""
+    request.body = data
+    return data
+
+
+def _shown(request: Request) -> str:
+    """
+    A request as the router's failure messages show it: with the whole
+    URL. ``repr()`` hides the values of query parameters that look like
+    secrets (``key``, ``token``, ...) — in a test, exactly such a value
+    may be why no route matches.
+
+    :param request: the request
+    :return: e.g. ``Request(GET https://api.example.com/items?key=abc)``
+    """
+    return f"Request({request.method} {request.url.as_str()})"
 
 
 def _build_response(
@@ -680,7 +745,7 @@ class Route:
                 effect = next(self._sequence, _UNSET)
             if effect is _UNSET:
                 raise UnmockedRequestError(
-                    f"{request!r} matched the route {self._pattern.described}, whose"
+                    f"{_shown(request)} matched the route {self._pattern.described}, whose"
                     f" sequence of {self._sequence_length} answer(s) is used up"
                 )
         if effect is None:
@@ -988,7 +1053,7 @@ class MockRouter:
         """
         unmatched = self.unmatched
         if unmatched:
-            listed = "\n  ".join(repr(request) for request in unmatched)
+            listed = "\n  ".join(_shown(request) for request in unmatched)
             raise UnmockedRequestError(f"{len(unmatched)} request(s) were not mocked:\n  {listed}")
         self._assert_nothing_blocked()
 
@@ -1023,7 +1088,7 @@ class MockRouter:
                     # setattr: patching a method of a class is nothing
                     # the type checkers have a spelling for
                     setattr(socket.socket, "connect", _blocked_connect)
-                    setattr(socket.socket, "connect_ex", _blocked_connect)
+                    setattr(socket.socket, "connect_ex", _blocked_connect_ex)
                 _blockers += 1
 
     def stop(self) -> None:
@@ -1101,7 +1166,8 @@ class MockRouter:
         """
         routes = "\n  ".join(repr(route) for route in self._routes) or "(none)"
         return UnmockedRequestError(
-            f"{request!r} is not mocked. The routes, in the order they are tried:\n  {routes}"
+            f"{_shown(request)} is not mocked. The routes, in the order they are"
+            f" tried:\n  {routes}"
         )
 
     def _answer(self, backend: Any, request: Request) -> "tuple[Route | None, Any]":
@@ -1126,7 +1192,13 @@ class MockRouter:
                 raise error
             return None, _PASS_THROUGH
         try:
-            return route, route._next_answer(request, captured)
+            answer = route._next_answer(request, captured)
+            if answer is _PASS_THROUGH and self._fallback is not None:
+                # the private router of a stub backend: "the backend
+                # itself" is the stub's script. (Handing the request to
+                # the stub's _send would lead straight back here.)
+                answer = self._fallback._next_answer(request, {})
+            return route, answer
         except BaseException as error:
             self._record(route, request, exception=error)
             raise
@@ -1293,23 +1365,58 @@ async def _ain_mode(mode: BodyMode, request: Request, response: Response) -> "Bo
     return await adeliver_bytes(request, response, mode)
 
 
+def _refuse(address: Any) -> "NetworkBlockedError":
+    """
+    Report a blocked connection attempt to the active routers.
+
+    :param address: where a socket wanted to connect
+    :return: the error to raise for the attempt
+    """
+    attempt = f"connection to {address!r}"
+    for router in list(_active):
+        if router._block_network:
+            router._blocked.append(attempt)
+    return NetworkBlockedError(
+        f"{attempt} blocked: a MockRouter with block_network=True is active, and this"
+        " request did not go through it"
+    )
+
+
+def _is_network(sock: socket.socket) -> bool:
+    """
+    :param sock: a socket about to connect
+    :return: whether it reaches for the network — local (unix domain)
+             sockets do not, and still connect
+    """
+    return sock.family in (socket.AF_INET, socket.AF_INET6)
+
+
 def _blocked_connect(sock: socket.socket, address: Any) -> Any:
     """
-    The stand-in for ``socket.connect`` / ``connect_ex`` while a router
-    blocks the network: local (unix domain) sockets still connect,
-    everything else is refused and reported to the active routers.
+    The stand-in for ``socket.connect`` while a router blocks the
+    network: local (unix domain) sockets still connect, everything else
+    is refused and reported to the active routers.
 
     :param sock: the socket
     :param address: where it wants to connect
     :raises NetworkBlockedError: for a network address
     """
-    if sock.family not in (socket.AF_INET, socket.AF_INET6):
-        return _real_connect(sock, address)
-    attempt = f"connection to {address!r}"
-    for router in list(_active):
-        if router._block_network:
-            router._blocked.append(attempt)
-    raise NetworkBlockedError(
-        f"{attempt} blocked: a MockRouter with block_network=True is active, and this"
-        " request did not go through it"
-    )
+    if _is_network(sock):
+        raise _refuse(address)
+    return _real_connect(sock, address)
+
+
+def _blocked_connect_ex(sock: socket.socket, address: Any) -> Any:
+    """
+    The same for ``socket.connect_ex``, which a local socket must keep
+    answering the way it does — with an error number instead of an
+    exception, and 0 for success.
+
+    :param sock: the socket
+    :param address: where it wants to connect
+    :return: what the real ``connect_ex`` returns for a local socket
+    :raises NetworkBlockedError: for a network address
+    """
+    if _is_network(sock):
+        raise _refuse(address)
+    return _real_connect_ex(sock, address)

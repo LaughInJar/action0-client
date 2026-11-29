@@ -136,6 +136,45 @@ class DeferredStubBackendTestCase(unittest.TestCase):
         with self.assertRaises(ConnectionResetError):
             deferred_result(backend.send(Request("https://example.com/")))
 
+    def test_deferred_result_leaves_the_value_in_the_deferred(self) -> None:
+        """
+        Test that unwrapping does not replace the Deferred's result:
+        the helper can be called again, a callback added later still
+        gets the value — and a Deferred that had not fired when it was
+        first asked is not damaged by the question.
+        """
+        from twisted.internet.defer import Deferred
+
+        late: "Deferred[str]" = Deferred()
+        with self.assertRaisesRegex(AssertionError, "not fired"):
+            deferred_result(late)
+        late.callback("value")
+
+        self.assertEqual(deferred_result(late), "value")
+        self.assertEqual(deferred_result(late), "value")
+        seen: list[str] = []
+        late.addCallback(seen.append)
+        self.assertEqual(seen, ["value"])
+
+    def test_deferred_result_waits_for_a_chained_deferred(self) -> None:
+        """
+        Test a Deferred that fired but whose chain waits for another
+        one: not fired yet — and when it then fails, the failure is not
+        swallowed by the earlier look.
+        """
+        from twisted.internet.defer import Deferred
+
+        inner: "Deferred[str]" = Deferred()
+        outer: "Deferred[str]" = Deferred()
+        outer.addCallback(lambda _: inner)
+        outer.callback("start")
+
+        with self.assertRaisesRegex(AssertionError, "not fired"):
+            deferred_result(outer)
+        inner.errback(ValueError("late failure"))
+        with self.assertRaisesRegex(ValueError, "late failure"):
+            deferred_result(outer)
+
     def test_deferred_result_rejects_pending_deferreds(self) -> None:
         """
         Test the has-not-fired assertion.

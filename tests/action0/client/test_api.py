@@ -102,6 +102,40 @@ class APIClientTestCase(unittest.TestCase):
             repr(client), "APIClient(https://api.example.com/v1 via StubBackend(0 requests))"
         )
 
+    def test_repr_redacts_the_secrets_of_the_base_url(self) -> None:
+        """
+        Test that a password and a secret query parameter in the base URL
+        are not shown — a client ends up in logs and tracebacks.
+        """
+        client = APIClient(
+            StubBackend(), "https://user:hunter2@api.example.com/v2?api_key=SECRET&page=2"
+        )
+
+        shown = repr(client)
+
+        self.assertNotIn("hunter2", shown)
+        self.assertNotIn("SECRET", shown)
+        self.assertEqual(
+            shown,
+            "APIClient(https://user:***@api.example.com/v2?api_key=***&page=2"
+            " via StubBackend(0 requests))",
+        )
+
+    def test_a_base_url_with_a_host_needs_a_scheme(self) -> None:
+        """
+        Test that a scheme-relative base URL is refused when the client
+        is created, instead of producing requests no backend can send;
+        a base URL without a host (a path alone) stays allowed.
+        """
+        with self.assertRaisesRegex(ValueError, "no scheme"):
+            APIClient(StubBackend(), "//api.example.com/v2")
+        with self.assertRaisesRegex(ValueError, "no scheme"):
+            APIClient(StubBackend(), Url("//api.example.com/v2"))
+
+        client = APIClient(StubBackend(Response(200, body="{}")), "/v2")
+        client.send(Ping())
+        self.assertEqual(client.backend.requests[0].url.as_str(), "/v2/ping")
+
 
 class AsyncAPIClientTestCase(unittest.IsolatedAsyncioTestCase):
     """

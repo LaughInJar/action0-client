@@ -1,5 +1,7 @@
+import errno
 import json
 import socket
+import ssl
 import threading
 import time
 import unittest
@@ -36,6 +38,13 @@ class EchoHandler(BaseHTTPRequestHandler):
             time.sleep(0.5)
         if self.path.startswith("/status/"):
             self.send_response(int(self.path.rsplit("/", 1)[1]))
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        if self.path.startswith("/folded"):
+            self.send_response(200)
+            # a header continued on the next line (an obsolete line fold)
+            self.send_header("X-Folded", "first\r\n second")
             self.send_header("Content-Length", "0")
             self.end_headers()
             return
@@ -188,6 +197,18 @@ class UrllibBackendTestCase(unittest.TestCase):
                 backend.send(Request(f"{self.base_url}/slow"))
         self.assertIsNotNone(caught.exception.request)
 
+    def test_folded_response_header_is_unfolded(self) -> None:
+        """
+        Test that a response header continued on the next line arrives as
+        one line instead of failing the send (``Headers`` refuses line
+        breaks in a value).
+        """
+        with UrllibBackend() as backend:
+            response = backend.send(Request(f"{self.base_url}/folded"))
+
+        self.assertEqual(response.status, 200)
+        self.assertEqual(response.headers["X-Folded"], "first second")
+
     def test_connection_error_is_translated(self) -> None:
         """
         Test that a refused connection surfaces as TransportError.
@@ -200,6 +221,60 @@ class UrllibBackendTestCase(unittest.TestCase):
         with UrllibBackend(timeout=1) as backend:
             with self.assertRaises(TransportError):
                 backend.send(Request(f"http://127.0.0.1:{port}/"))
+
+    def test_bare_network_errors_are_translated(self) -> None:
+        """
+        Test the failures that reach the backend bare while a response
+        is read — a TLS error, an OSError with a network error number —
+        and that an OSError which is none of the network's business (the
+        file behind a request body, say) is left alone.
+        """
+        request = Request("https://example.com/")
+        backend = UrllibBackend()
+
+        for error in (
+            ssl.SSLEOFError(8, "EOF occurred in violation of protocol"),
+            OSError(errno.EHOSTUNREACH, "No route to host"),
+            OSError(errno.ENETUNREACH, "Network is unreachable"),
+        ):
+            with self.subTest(error=error):
+                translated = backend.translate_error(error, request)
+                self.assertIsInstance(translated, TransportError)
+                self.assertNotIsInstance(translated, TimeoutError)
+                assert isinstance(translated, TransportError)
+                self.assertIs(translated.request, request)
+
+        missing = FileNotFoundError(errno.ENOENT, "No such file or directory")
+        self.assertIs(backend.translate_error(missing, request), missing)
+
+    def test_body_without_content_type_is_not_labelled_a_form(self) -> None:
+        """
+        Test that a raw body is sent as application/octet-stream instead
+        of urllib's default label for every body (an HTML form), and
+        that a Content-Type of the request's own is kept.
+        """
+        with UrllibBackend() as backend:
+            raw = backend.send(Request(f"{self.base_url}/raw", "POST", body=b"\x00raw"))
+            typed = backend.send(
+                Request(
+                    f"{self.base_url}/typed",
+                    "POST",
+                    headers={"content-type": "text/plain"},
+                    body="text",
+                )
+            )
+            bodyless = backend.send(Request(f"{self.base_url}/none"))
+
+        def sent_type(response: Any) -> "str | None":
+            headers = {
+                name.lower(): value
+                for name, value in json.loads(response.body_str())["headers"].items()
+            }
+            return headers.get("content-type")
+
+        self.assertEqual(sent_type(raw), "application/octet-stream")
+        self.assertEqual(sent_type(typed), "text/plain")
+        self.assertIsNone(sent_type(bodyless))
 
     def test_custom_opener_is_used(self) -> None:
         """

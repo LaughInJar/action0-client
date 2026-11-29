@@ -33,6 +33,7 @@ from typing import Protocol
 
 from action0.req import Request
 from action0.req import Response
+from action0.url import Url
 
 from ._parse import parse_failure
 from .backend import Backend
@@ -185,6 +186,24 @@ class MemoryCache:
             return len(self._entries)
 
 
+def _canonical_url(url: Url) -> str:
+    """
+    The URL in the one spelling all its equivalent spellings share, for
+    the cache key: normalized (``Url.normalize()`` — canonical percent
+    escapes, no default port, no dot segments), and the query rendered
+    from its pairs instead of as it was written ("%20" and "+" are the
+    same space). The order of the parameters stays.
+
+    :param url: the URL of a request (not modified)
+    :return: the canonical URL string
+    """
+    canonical = url.normalize()
+    # a query that was parsed from a string is rendered as written until
+    # it is modified; assigning the pairs makes it render them anew
+    canonical.query = list(canonical.query.as_single_tuples())
+    return canonical.as_str()
+
+
 @dataclass(frozen=True)
 class CachePolicy:
     """
@@ -225,13 +244,19 @@ class CachePolicy:
         :py:attr:`vary_headers` values and — for a request that has one —
         the body.
 
+        The URL goes in normalized, so that two spellings of the same
+        URL share one entry: ``/%7Euser?q=a%20b`` and ``/~user?q=a+b``,
+        a default port written out or not, ``/a/../b`` and ``/b``. The
+        order of the query parameters is kept — to a server, and to a
+        signature over the query, it can matter.
+
         :param request: the request to key
         :return: the explicit key, or a digest string
         """
         explicit = RequestOptions.of(request).cache_key
         if explicit is not None:
             return explicit
-        parts = [request.method, request.url.as_str()]
+        parts = [request.method, _canonical_url(request.url)]
         for name in self.vary_headers:
             parts.append(f"{name.casefold()}: {','.join(request.headers.get_all(name))}")
         if isinstance(request.body, (bytes, str)):

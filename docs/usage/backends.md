@@ -35,6 +35,24 @@ also takes a `retries=` policy) and
 (`twisted.web.client.Agent`, plus a `reactor=` for the timeout clock).
 All of them accept `timeout=`, `follow_redirects=` and `hooks=`.
 
+A few things the backends even out between the libraries, so that a
+request behaves the same whichever one sends it:
+
+- {py:class}`~action0.client.backends.requests.RequestsBackend` honours
+  the environment like `requests.get()` does: proxies and the CA bundle
+  named by `REQUESTS_CA_BUNDLE` / `CURL_CA_BUNDLE` apply, unless the
+  session sets `trust_env = False`.
+- {py:class}`~action0.client.backends.urllib.UrllibBackend` sends a
+  request that has a body but no `Content-Type` as
+  `application/octet-stream`. urllib would otherwise label every such
+  body as an HTML form; the other libraries send no `Content-Type`.
+- {py:class}`~action0.client.backends.twisted.TwistedBackend` returns a
+  body that is delimited by the end of the connection (no
+  `Content-Length`, not chunked) like the other backends do, instead of
+  failing with Twisted's `PartialDownloadError`.
+- A response header that is continued on the next line (an obsolete line
+  fold) arrives as one line from every backend.
+
 ## httpx or httpx2
 
 [httpx2](https://pypi.org/project/httpx2/) is a maintained fork of httpx

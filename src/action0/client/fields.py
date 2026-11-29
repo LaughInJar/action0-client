@@ -91,6 +91,11 @@ class FieldSpec:
     """A custom serializer applied to the value before the standard value
     coercion; ``None`` uses the standard coercion only."""
 
+    allow_slash: bool = False
+    """Only for :py:attr:`Location.PATH`: whether a ``/`` in the value
+    separates path segments (``True``) or is part of the one segment the
+    value fills and therefore sent as ``%2F`` (``False``, the default)."""
+
 
 def _field(spec: FieldSpec, default: Any, default_factory: Any, repr: bool) -> Any:
     """
@@ -169,6 +174,7 @@ def path_param(
     *,
     default: Any = dataclasses.MISSING,
     serialize: Callable[[Any], Any] | None = None,
+    allow_slash: bool = False,
     repr: bool = True,
 ) -> Any:
     """
@@ -176,12 +182,32 @@ def path_param(
     name in the operation's ``path`` template. The value must serialize to
     a single scalar and (unlike everywhere else) must not be ``None``.
 
+    The value fills exactly ONE path segment, whatever it contains: a
+    ``/`` in it is sent as ``%2F``, and a value that would change which
+    endpoint is addressed — an empty one, ``.`` or ``..`` — is refused
+    with a :py:class:`ValueError` when the request is built. So a value
+    from an untrusted source cannot reach another endpoint than the one
+    the operation declares.
+
+    For a placeholder that is meant to span several segments — a file
+    path, a Git ref like ``heads/main`` — pass ``allow_slash=True``: the
+    value is then split at its slashes, and each part is one segment
+    (encoded and checked like above)::
+
+        class GetFile(JsonOperation[Any]):
+            path = "/repos/{repo}/contents/{file}"
+
+            repo: str = path_param()
+            file: str = path_param(allow_slash=True)  # "docs/index.md"
+
     :param default: the field default; without one the field is required
     :param serialize: a custom serializer applied to the value first
+    :param allow_slash: whether a ``/`` in the value separates path
+                        segments instead of being encoded
     :param repr: whether the field shows up in the operation's ``repr()``
     :return: the dataclass field
     """
-    spec = FieldSpec(Location.PATH, serialize=serialize)
+    spec = FieldSpec(Location.PATH, serialize=serialize, allow_slash=allow_slash)
     return _field(spec, default, dataclasses.MISSING, repr)
 
 
