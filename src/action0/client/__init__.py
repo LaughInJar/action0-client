@@ -66,7 +66,7 @@ from .wrapper import AsyncBackendWrapper
 from .wrapper import DeferredBackendWrapper
 from .wrapper import SyncBackendWrapper
 
-__version__: str = "0.1.0"
+__version__: str = "0.2.0"
 
 __all__ = [
     "APIClient",

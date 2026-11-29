@@ -268,8 +268,8 @@ checks, verifies the tag matches `__version__`, builds sdist + wheel and
 publishes to PyPI via trusted publishing:
 
 ```shell
-git tag v0.1.0
-git push origin v0.1.0
+git tag v0.2.0
+git push origin v0.2.0
 ```
 
 ## AI-assisted development
