@@ -6,6 +6,8 @@ numbers follow [Semantic Versioning](https://semver.org/).
 
 ## Unreleased
 
+## 0.2.0 — 2026-11-29
+
 ### Added
 
 - `MockRouter` in `action0.client.testing`: mocking that does not depend
