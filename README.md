@@ -255,6 +255,9 @@ uv run ruff check    # lint
 uv run ruff format   # format
 uv run mypy          # type-check (also: uv run pyright, uv run ty check)
 
+# what a send costs without the network: stage timings and call counts
+uv run python benchmarks/send_pipeline.py
+
 # build the docs (Sphinx; deployed to GitHub Pages on push to main)
 uv run --group docs sphinx-build -W docs docs/_build/html
 ```

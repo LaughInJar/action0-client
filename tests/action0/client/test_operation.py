@@ -19,6 +19,9 @@ from action0.client.fields import json_body
 from action0.client.fields import json_field
 from action0.client.fields import path_param
 from action0.client.fields import query
+from action0.client.operation import _joined
+from action0.client.operation import _render_path
+from action0.client.operation import _template_parts
 from action0.req import Method
 from action0.req import Request
 from action0.req import Response
@@ -514,6 +517,22 @@ class AsRequestTestCase(unittest.TestCase):
         self.assertNotIn("code=", str(request.body))
         self.assertNotIn("s&cret", repr(Token(grant_type="x", client_secret="s&cret")))
 
+    def test_form_without_any_value_is_an_empty_body(self) -> None:
+        """
+        Test an operation whose form fields are all ``None``: the body
+        is an empty form, still declared as one.
+        """
+
+        class Filter(JsonOperation[Any]):
+            method = Method.POST
+            path = "/filter"
+            color: "str | None" = form_field(default=None)
+            size: "str | None" = form_field(default=None)
+
+        request = Filter().as_request("https://api.example.com")
+        self.assertEqual(request.body, "")
+        self.assertEqual(request.headers["Content-Type"], "application/x-www-form-urlencoded")
+
     def test_form_fields_do_not_touch_the_query(self) -> None:
         """
         Test that form fields go into the body only — query fields on the
@@ -662,6 +681,91 @@ class AsRequestTestCase(unittest.TestCase):
             operation.as_request("/v2").url.as_str(),
             "/v2/shelves/a/items?q=x&pageSize=25",
         )
+
+    def test_the_url_is_joined_the_general_way_for_every_base(self) -> None:
+        """
+        Test that the URL of a request — put together inside the
+        request's own copy of the base URL — is the one the general way
+        of joining gives (``_joined()``, a copy of the base with the
+        path appended), for bases of every shape: with and without a
+        path, a trailing slash, a host, a scheme, a query, a fragment,
+        userinfo, and with path params on the last segment.
+        """
+        bases = (
+            "https://api.example.com",
+            "https://api.example.com/",
+            "https://api.example.com/v2",
+            "https://api.example.com/v2/",
+            "https://api.example.com/v2//",
+            "https://api.example.com/a%20b/c",
+            "https://user:secret@api.example.com:8443/v2?token=t#top",
+            "https://api.example.com/v2;version=1",
+            "https://api.example.com/v2;version=1/",
+            "https://api.example.com;version=1",
+            "//api.example.com",
+            "//api.example.com/v2",
+            "",
+            "/",
+            "v2",
+            "v2/",
+            "/v2",
+            "?token=t",
+            "#top",
+            "mailto:someone@example.com",
+            "file:///srv/api",
+        )
+        operation = SearchOperation(shelf="a/b c", q="x y")
+        encoded_path = "/shelves/a%2Fb%20c/items"
+        for base_url in bases:
+            with self.subTest(base_url=base_url):
+                expected = _joined(Url(base_url), encoded_path)
+                expected.query.add("q", "x y")
+                expected.query.add("pageSize", 25)
+
+                request = operation.as_request(base_url)
+                self.assertEqual(request.url.as_str(), expected.as_str())
+                self.assertEqual(request.url, expected)
+
+    def test_the_request_url_is_the_requests_own(self) -> None:
+        """
+        Test that the request works on a copy of the base URL: neither
+        building the request nor changing its URL afterwards shows in
+        the base, with and without path params on it.
+        """
+        operation = SearchOperation(shelf="a", q="x")
+        for base_url in ("https://api.example.com/v2?token=t", "https://api.example.com/v2;v=1"):
+            with self.subTest(base_url=base_url):
+                base = Url(base_url)
+                request = operation.as_request(base)
+                self.assertIsNot(request.url, base)
+                request.url.query.add("more", "1")
+                request.url.path = "/elsewhere"
+                self.assertEqual(base.as_str(), base_url)
+
+    def test_a_path_template_is_taken_apart_once(self) -> None:
+        """
+        Test that rendering a template again reuses its parsed form, and
+        that the remembered form renders every set of values right.
+        """
+        template = "/shelves of mine/{shelf}/items/{item}"
+        _template_parts.cache_clear()
+        self.assertEqual(
+            _render_path(template, {"shelf": "a", "item": "1"}),
+            "/shelves%20of%20mine/a/items/1",
+        )
+        self.assertEqual(
+            _render_path(template, {"shelf": "b", "item": "2"}),
+            "/shelves%20of%20mine/b/items/2",
+        )
+        info = _template_parts.cache_info()
+        self.assertEqual((info.misses, info.hits), (1, 1))
+        self.assertEqual(
+            _template_parts(template),
+            (("/shelves%20of%20mine/", "shelf"), ("/items/", "item")),
+        )
+        # a template without placeholders, and one ending in literal text
+        self.assertEqual(_render_path("/ping", {}), "/ping")
+        self.assertEqual(_render_path("/items/{item}/tags", {"item": "1"}), "/items/1/tags")
 
     def test_empty_path_uses_the_base_url(self) -> None:
         """
