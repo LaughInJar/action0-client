@@ -6,6 +6,25 @@ numbers follow [Semantic Versioning](https://semver.org/).
 
 ## Unreleased
 
+### Fixed
+
+- A send no longer leaves reference cycles behind. Until now every
+  `APIClient.send` tied the request, the response, its body and the
+  parsed result into a cycle (the parse step travelling on the request
+  remembered the response, which points back to its request), so all of
+  it was freed only by Python's cycle collector. Under load the
+  collector then took a large share of the time — 18 to 44% of the wall
+  time in a benchmark with 100 concurrent requests, in pauses of up to
+  273 ms. Now everything a send allocates is freed by reference
+  counting as soon as it is dropped; each response is still parsed
+  exactly once, also through the retrying and caching backends.
+- The same for the cycles on the paths around it: a transport error
+  raised by a backend built on the base classes, an unparseable
+  response rejected by a retry policy with `retry_parse_errors`, every
+  send through `RetryingDeferredBackend` and through
+  `ThreadPoolBackend`, a failing cache store, and a failure raised by
+  `deferred_result`.
+
 ## 0.2.0 — 2026-11-29
 
 ### Added

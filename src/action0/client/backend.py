@@ -307,10 +307,19 @@ class BaseSyncBackend(_BaseBackend, ABC):
                 response = mock._dispatch_sync(self, request)
         except Exception as error:
             translated = self.translate_error(error, request)
-            self._run_error_hooks(request, translated, time.monotonic() - started)
-            if translated is error:
-                raise
-            raise translated from error
+            try:
+                self._run_error_hooks(request, translated, time.monotonic() - started)
+                if translated is error:
+                    raise
+                raise translated from error
+            finally:
+                # This frame is part of the traceback of the error being
+                # raised, so an error left in a local variable would be
+                # a reference cycle (error -> traceback -> frame ->
+                # error). Every failed request would then wait for the
+                # cycle collector — whose runs are costly, and failures
+                # come in bursts exactly when the load is high.
+                del translated
         return self._run_response_hooks(request, response, time.monotonic() - started)
 
     @abstractmethod
@@ -388,10 +397,19 @@ class BaseAsyncBackend(_BaseBackend, ABC):
                 response = await mock._dispatch_async(self, request)
         except Exception as error:
             translated = self.translate_error(error, request)
-            self._run_error_hooks(request, translated, time.monotonic() - started)
-            if translated is error:
-                raise
-            raise translated from error
+            try:
+                self._run_error_hooks(request, translated, time.monotonic() - started)
+                if translated is error:
+                    raise
+                raise translated from error
+            finally:
+                # This frame is part of the traceback of the error being
+                # raised, so an error left in a local variable would be
+                # a reference cycle (error -> traceback -> frame ->
+                # error). Every failed request would then wait for the
+                # cycle collector — whose runs are costly, and failures
+                # come in bursts exactly when the load is high.
+                del translated
         return self._run_response_hooks(request, response, time.monotonic() - started)
 
     @abstractmethod
@@ -491,10 +509,19 @@ class BaseDeferredBackend(_BaseBackend, ABC):
             # initiating the request failed synchronously — deliver the
             # (translated) error through the Deferred like any other failure
             translated = self.translate_error(error, request)
-            self._run_error_hooks(request, translated, time.monotonic() - started)
-            if translated is not error:
-                translated.__cause__ = error
-            return fail(translated)
+            try:
+                self._run_error_hooks(request, translated, time.monotonic() - started)
+                if translated is not error:
+                    translated.__cause__ = error
+                return fail(translated)
+            finally:
+                # This frame is part of the error's traceback, so an
+                # error left in a local variable would be a reference
+                # cycle (error -> traceback -> frame -> error). Every
+                # failed request would then wait for the cycle collector
+                # — whose runs are costly, and failures come in bursts
+                # exactly when the load is high.
+                del translated
         return result.addCallbacks(on_response, on_failure)
 
     @abstractmethod

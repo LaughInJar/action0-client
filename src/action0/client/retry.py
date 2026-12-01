@@ -43,6 +43,7 @@ from action0.req.body import AsyncIterableBody
 from action0.req.body import FileBody
 from action0.req.body import IterableBody
 
+from ._parse import forget_parse
 from ._parse import parse_failure
 from .backend import Backend
 from .errors import TransportError
@@ -344,7 +345,24 @@ def _retryable_parse_error(
     if not policy.applies_to(request):
         return False
     error = parse_failure(request, response)
-    return error is not None and policy.should_retry_parse_error(request, response, error, attempt)
+    try:
+        if error is None or not policy.should_retry_parse_error(request, response, error, attempt):
+            return False
+        # The response is thrown away, so the client's final parse step
+        # never sees it and never empties the memo. Emptied here, or the
+        # memo would hold the rejected response (which points back to
+        # the request holding the memo) through the wait and the next
+        # attempt: a reference cycle, freed only by the cycle collector,
+        # whose runs are expensive under load.
+        forget_parse(request)
+        return True
+    finally:
+        # The error was caught further down the stack, so its traceback
+        # leads back to this frame. Keeping it in a local variable would
+        # close a reference cycle (error -> traceback -> frame -> error)
+        # and leave every failed parse to the cycle collector instead of
+        # reference counting.
+        del error
 
 
 def _discard(response: Response) -> None:
@@ -560,8 +578,6 @@ class RetryingDeferredBackend(DeferredBackendWrapper):
         :param request: the request to send
         :return: a Deferred firing with the response of the last attempt
         """
-        from twisted.internet.task import deferLater
-
         if not _claim(request, self):
             # a retrying wrapper further out is in charge of this request
             return self._inner.send(request)
@@ -572,42 +588,59 @@ class RetryingDeferredBackend(DeferredBackendWrapper):
             from twisted.internet import reactor as global_reactor
 
             self._reactor = global_reactor
-        clock = self._reactor
-
-        policy = self._policy
-
-        def attempt_once(attempt: int) -> "Deferred[Response]":
-            def on_response(response: Response) -> "Response | Deferred[Response]":
-                if not policy.should_retry_response(
-                    request, response, attempt
-                ) and not _retryable_parse_error(policy, request, response, attempt):
-                    return response
-                _discard(response)
-                return wait_and_repeat(response)
-
-            def on_failure(failure: "Failure") -> "Failure | Deferred[Response]":
-                error = failure.value
-                if error is None or not policy.should_retry_error(request, error, attempt):
-                    return failure
-                return wait_and_repeat(None)
-
-            def wait_and_repeat(rejected: "Response | None") -> "Deferred[Response]":
-                delay = policy.delay_for(attempt, rejected)
-                waited: "Deferred[None]" = deferLater(clock, delay)
-                return waited.addCallback(lambda _: attempt_once(attempt + 1))
-
-            return cast(
-                "Deferred[Response]",
-                self._inner.send(request).addCallbacks(on_response, on_failure),
-            )
 
         def released(outcome: T) -> T:
             _release(request, self)
             return outcome
 
         try:
-            return attempt_once(1).addBoth(released)
+            return self._attempt(request, 1).addBoth(released)
         except BaseException:
             # the wrapped send raised instead of returning a Deferred
             _release(request, self)
             raise
+
+    def _attempt(self, request: Request, attempt: int) -> "Deferred[Response]":
+        """
+        One attempt and — through its callbacks — all that follow it:
+        one attempt counter for transport errors, transient statuses and
+        unparseable responses alike.
+
+        This is a method, not a function nested in :py:meth:`send`, on
+        purpose: a nested function that calls itself refers to itself
+        through its own closure. That is a reference cycle left behind
+        by every send, even one that succeeds at once, and only the
+        cycle collector frees those — at a CPU cost that adds up under
+        load. A method refers to nothing but ``self``.
+
+        :param request: the request to send
+        :param attempt: the (1-based) number of this attempt
+        :return: a Deferred firing with the response of the last attempt
+        """
+        from twisted.internet.task import deferLater
+
+        policy = self._policy
+
+        def on_response(response: Response) -> "Response | Deferred[Response]":
+            if not policy.should_retry_response(
+                request, response, attempt
+            ) and not _retryable_parse_error(policy, request, response, attempt):
+                return response
+            _discard(response)
+            return wait_and_repeat(response)
+
+        def on_failure(failure: "Failure") -> "Failure | Deferred[Response]":
+            error = failure.value
+            if error is None or not policy.should_retry_error(request, error, attempt):
+                return failure
+            return wait_and_repeat(None)
+
+        def wait_and_repeat(rejected: "Response | None") -> "Deferred[Response]":
+            delay = policy.delay_for(attempt, rejected)
+            waited: "Deferred[None]" = deferLater(self._reactor, delay)
+            return waited.addCallback(lambda _: self._attempt(request, attempt + 1))
+
+        return cast(
+            "Deferred[Response]",
+            self._inner.send(request).addCallbacks(on_response, on_failure),
+        )
