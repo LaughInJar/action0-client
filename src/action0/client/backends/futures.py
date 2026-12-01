@@ -109,23 +109,44 @@ class ThreadPoolBackend:
         :return: a Future of the return value of ``fn``
         """
         chained: "Future[S]" = Future()
+        # A Future keeps its done-callbacks for good. The send's Future
+        # keeps ``propagate``, the mapped one keeps ``give_up``, which
+        # leads back to the send's: if ``propagate`` referred to the
+        # mapped Future directly, the two would be tied into a reference
+        # cycle on every send — both Futures, the response and the
+        # parsed result freed only by the cycle collector, whose runs
+        # cost real CPU time at one cycle per request. So ``propagate``
+        # takes the mapped Future out of this list and leaves nothing
+        # behind that leads to it.
+        handover = [chained]
 
         def propagate(done: "Future[T]") -> None:
-            if done.cancelled():
-                chained.cancel()
-            # From here on the chained Future can no longer be cancelled
-            # — or it was already, by the lines above or by the caller:
-            # then nobody waits for a result, and setting one would fail.
-            if not chained.set_running_or_notify_cancel():
-                return
-            error = done.exception()
-            if error is not None:
-                chained.set_exception(error)
-                return
+            mapped = handover.pop()
             try:
-                chained.set_result(fn(done.result()))
-            except BaseException as fn_error:  # noqa: BLE001 — must reach the Future
-                chained.set_exception(fn_error)
+                if done.cancelled():
+                    mapped.cancel()
+                # From here on the mapped Future can no longer be
+                # cancelled — or it was already, by the lines above or by
+                # the caller: then nobody waits for a result, and setting
+                # one would fail.
+                if not mapped.set_running_or_notify_cancel():
+                    return
+                error = done.exception()
+                if error is not None:
+                    mapped.set_exception(error)
+                    return
+                try:
+                    mapped.set_result(fn(done.result()))
+                except BaseException as fn_error:  # noqa: BLE001 — must reach the Future
+                    mapped.set_exception(fn_error)
+            finally:
+                # An error raised by ``fn`` has this frame in its
+                # traceback, and the mapped Future now holds that error:
+                # keeping the Future in a local variable would close a
+                # reference cycle (Future -> error -> traceback -> frame
+                # -> Future) and leave every failed parse to the cycle
+                # collector.
+                del mapped
 
         def give_up(mapped: "Future[S]") -> None:
             # cancelling the mapped Future cancels the send as well, if

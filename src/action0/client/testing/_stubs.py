@@ -320,7 +320,22 @@ def deferred_result(deferred: "Deferred[T]") -> T:
     if not results:
         # fired, but its chain waits for a Deferred a callback returned
         raise AssertionError("the Deferred has not fired yet")
-    result = results[0]
+    result = results.pop()
     if isinstance(result, Failure):
-        result.raiseException()
+        # What Failure.raiseException() does — but that method keeps the
+        # Failure in its own frame, which becomes part of the traceback
+        # of the error it raises: a reference cycle around every raised
+        # failure. Cycles are freed only by the cycle collector, and a
+        # test checking that the code under test leaves the collector
+        # nothing to do (the collector is expensive at one cycle per
+        # request) would fail because of this helper. So the error is
+        # raised here, and no variable of this frame holds on to it.
+        error, traceback = result.value, result.tb
+        if error is None:  # pragma: no cover — a Failure always carries a value
+            result.raiseException()
+        del result
+        try:
+            raise error.with_traceback(traceback)
+        finally:
+            del error, traceback
     return cast("T", result)

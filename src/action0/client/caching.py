@@ -35,6 +35,7 @@ from action0.req import Request
 from action0.req import Response
 from action0.url import Url
 
+from ._parse import forget_parse
 from ._parse import parse_failure
 from .backend import Backend
 from .backends._body import adeliver_bytes
@@ -342,6 +343,24 @@ def _worth_storing(policy: CachePolicy, request: Request, response: Response) ->
     return policy.should_store(request, response) and parse_failure(request, response) is None
 
 
+def _abandon(request: Request) -> None:
+    """
+    Clean up after a store write that failed: the response is not
+    handed on, although :py:func:`_worth_storing` has just parsed it.
+
+    The parse result is remembered on the request until the client's
+    final parse step takes it — a step that is never reached now. Left
+    filled, the memo would tie the request, the response and the parsed
+    result into a reference cycle that only the cycle collector frees,
+    and that for every request while the cache store is failing. The
+    collector's runs cost CPU time just when it is scarce, so the memo
+    is emptied here and reference counting frees everything.
+
+    :param request: the request whose response is not handed on
+    """
+    forget_parse(request)
+
+
 def _entry(response: Response) -> Response:
     """
     What goes into the store for a response: an independent copy without
@@ -441,7 +460,11 @@ class CachingSyncBackend(SyncBackendWrapper):
             return _fresh_copy(cached, request)
         response = self._inner.send(request)
         if _worth_storing(self._policy, request, response):
-            self._store.set(key, _entry(response), self._policy.ttl_for(request))
+            try:
+                self._store.set(key, _entry(response), self._policy.ttl_for(request))
+            except BaseException:
+                _abandon(request)
+                raise
         return response
 
 
@@ -521,7 +544,13 @@ class CachingAsyncBackend(AsyncBackendWrapper):
             return await _afresh_copy(cached, request)
         response = await self._inner.send(request)
         if _worth_storing(self._policy, request, response):
-            await self._keep(key, _entry(response), self._policy.ttl_for(request))
+            try:
+                await self._keep(key, _entry(response), self._policy.ttl_for(request))
+            except BaseException:
+                # also a cancellation (a timeout around the send) while
+                # an AsyncCacheStore is being written
+                _abandon(request)
+                raise
         return response
 
 
@@ -574,7 +603,11 @@ class CachingDeferredBackend(DeferredBackendWrapper):
 
         def store_and_pass(response: Response) -> Response:
             if _worth_storing(self._policy, request, response):
-                self._store.set(key, _entry(response), self._policy.ttl_for(request))
+                try:
+                    self._store.set(key, _entry(response), self._policy.ttl_for(request))
+                except BaseException:
+                    _abandon(request)
+                    raise
             return response
 
         return self._inner.send(request).addCallback(store_and_pass)

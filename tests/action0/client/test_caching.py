@@ -2,13 +2,16 @@ import hashlib
 import pickle
 import unittest
 from typing import Any
+from typing import ClassVar
 
 from action0.client import APIClient
 from action0.client import BodyMode
 from action0.client import CachePolicy
 from action0.client import JsonOperation
 from action0.client import MemoryCache
+from action0.client import PayloadError
 from action0.client import RequestOptions
+from action0.client import RetryPolicy
 from action0.client import json_field
 from action0.client import query
 from action0.client.backends.futures import ThreadPoolBackend
@@ -16,6 +19,7 @@ from action0.client.caching import AsyncCacheStore
 from action0.client.caching import CachingAsyncBackend
 from action0.client.caching import CachingDeferredBackend
 from action0.client.caching import CachingSyncBackend
+from action0.client.retry import RetryingSyncBackend
 from action0.client.testing import AsyncStubBackend
 from action0.client.testing import DeferredStubBackend
 from action0.client.testing import StubBackend
@@ -894,3 +898,102 @@ class CacheablePostTestCase(unittest.IsolatedAsyncioTestCase):
         client.send(Order(item="a"))
         client.send(Order(item="a"))
         self.assertEqual(len(inner.requests), 2)
+
+
+class CountingRates(JsonOperation[Any]):
+    """An operation that counts how often a response body was decoded."""
+
+    path = "/rates"
+    loads: ClassVar[list[int]] = []
+
+    def load(self, response: Response) -> Any:
+        self.loads.append(response.status)
+        return super().load(response)
+
+
+class ParsedOnceTestCase(unittest.IsolatedAsyncioTestCase):
+    """
+    tests that the caching wrappers' look at the parse result (a
+    response the operation cannot parse is not stored) shares its one
+    parse run with the client's own final step
+    """
+
+    BASE_URL = "https://api.example.com"
+    GOOD = '{"eur": 1.1}'
+
+    def setUp(self) -> None:
+        CountingRates.loads.clear()
+
+    def test_sync(self) -> None:
+        """
+        Test the sync wrapper: a fetched response is parsed once, and so
+        is the copy handed out for a hit.
+        """
+        inner = StubBackend(Response(200, body=self.GOOD))
+        client = APIClient(CachingSyncBackend(inner), self.BASE_URL)
+        self.assertEqual(client.send(CountingRates()), {"eur": 1.1})
+        self.assertEqual(CountingRates.loads, [200])
+        self.assertEqual(client.send(CountingRates()), {"eur": 1.1})
+        self.assertEqual(CountingRates.loads, [200, 200])
+        self.assertEqual(len(inner.requests), 1)
+
+    async def test_async(self) -> None:
+        """
+        Test the async wrapper likewise.
+        """
+        inner = AsyncStubBackend(Response(200, body=self.GOOD))
+        client = APIClient(CachingAsyncBackend(inner), self.BASE_URL)
+        self.assertEqual(await client.send(CountingRates()), {"eur": 1.1})
+        self.assertEqual(CountingRates.loads, [200])
+        self.assertEqual(await client.send(CountingRates()), {"eur": 1.1})
+        self.assertEqual(CountingRates.loads, [200, 200])
+        self.assertEqual(len(inner.requests), 1)
+
+    def test_deferred(self) -> None:
+        """
+        Test the Twisted wrapper likewise.
+        """
+        inner = DeferredStubBackend(Response(200, body=self.GOOD))
+        client = APIClient(CachingDeferredBackend(inner), self.BASE_URL)
+        self.assertEqual(deferred_result(client.send(CountingRates())), {"eur": 1.1})
+        self.assertEqual(CountingRates.loads, [200])
+        self.assertEqual(deferred_result(client.send(CountingRates())), {"eur": 1.1})
+        self.assertEqual(CountingRates.loads, [200, 200])
+        self.assertEqual(len(inner.requests), 1)
+
+    def test_unparseable_response_is_parsed_once_and_not_stored(self) -> None:
+        """
+        Test the reason the wrapper asks at all: a 200 the operation
+        cannot parse raises — after one parse run — and is fetched
+        again by the next send instead of being served from the cache.
+        """
+        inner = StubBackend(Response(200, body="<html>"), Response(200, body=self.GOOD))
+        client = APIClient(CachingSyncBackend(inner), self.BASE_URL)
+        with self.assertRaises(PayloadError):
+            client.send(CountingRates())
+        self.assertEqual(CountingRates.loads, [200])
+        self.assertEqual(client.send(CountingRates()), {"eur": 1.1})
+        self.assertEqual(len(inner.requests), 2)
+
+    def test_through_the_cache_and_the_retry(self) -> None:
+        """
+        Test the documented stack, cache over retry, with both wrappers
+        asking about the parse result: three responses arrive, each is
+        parsed once — and the hit afterwards costs one more parse and no
+        request.
+        """
+        inner = StubBackend(
+            Response(200, body="<html>"),
+            Response(200, body="<html>"),
+            Response(200, body=self.GOOD),
+        )
+        policy = RetryPolicy(attempts=3, backoff=0, retry_parse_errors=(PayloadError,))
+        backend = CachingSyncBackend(RetryingSyncBackend(inner, policy))
+        client = APIClient(backend, self.BASE_URL)
+        self.assertEqual(client.send(CountingRates()), {"eur": 1.1})
+        self.assertEqual(CountingRates.loads, [200, 200, 200])
+        self.assertEqual(len(inner.requests), 3)
+
+        self.assertEqual(client.send(CountingRates()), {"eur": 1.1})
+        self.assertEqual(CountingRates.loads, [200, 200, 200, 200])
+        self.assertEqual(len(inner.requests), 3)
