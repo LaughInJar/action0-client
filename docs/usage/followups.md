@@ -75,11 +75,12 @@ Two rules:
   way a link on a page is: `follow(first, "?cursor=c4")` requests
   `https://api.example.com/v1/items?cursor=c4`.
 - **A link to another origin is refused.** The request carries the
-  client's default headers and — through an auth backend —
+  client's default headers and — through an [auth backend](auth.md) —
   its credentials, and those must not go wherever a response points. A
   different scheme, host or port raises a `ValueError`; pass
   `allow_other_origin=True` where it is meant (a download served from
-  another host, say).
+  another host, say — and consider
+  [`RequestOptions(auth=False)`](auth.md) for it).
 
 ## Written once, for every backend
 

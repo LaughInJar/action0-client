@@ -82,14 +82,17 @@ Wrappers nest, and the order decides what each layer sees. A request
 travels from the outermost wrapper inwards. The recommended order is:
 
 ```text
-cache  →  retry  →  throttle  →  backend (with its hooks)
+cache  →  retry  →  throttle  →  auth  →  backend (with its hooks)
 ```
 
 ```python
 backend = CachingAsyncBackend(  # outermost: answers hits itself
     RetryingAsyncBackend(  # sends again on transient failures
         Throttled(  # passed before every attempt
-            AsyncHttpxBackend(hooks=[MetricsHook()]),  # the I/O, instrumented
+            AuthAsyncBackend(  # signs every attempt, obtains the token
+                AsyncHttpxBackend(hooks=[MetricsHook()]),  # the I/O, instrumented
+                auth,
+            ),
             interval=0.1,
         ),
         RetryPolicy(attempts=3),
@@ -113,6 +116,15 @@ What follows from that order:
   retries respect the rate limit too. Wrapped *around* the retry
   backend it would count requests instead of attempts — retries would
   then go out without waiting.
+
+- **Auth goes innermost.** An [auth backend](auth.md) signs each
+  attempt as it leaves — after the throttle's wait, so a signature that
+  is valid for a short time is as fresh as it can be — and nothing
+  changes the request after it. The token request it sends goes
+  straight to the backend: it is not cached, not retried by the layers
+  above and does not pass the throttle. A hook that *changes* a signed
+  part of the request would break the signature; hooks run after the
+  wrappers.
 
 To count requests as your application sees them (one per call, cache
 hits included), wrap the outermost backend in a small wrapper of your

@@ -215,6 +215,34 @@ Streamed bodies are saved with `response.save_body(path, append=True)`,
 which makes HTTP Range-resumable downloads a short loop — see the
 [guide](https://laughinjar.github.io/action0-client/usage/streaming.html).
 
+### Authentication
+
+A fixed API key is a default header of the client. Everything else —
+tokens that expire, signatures that must be made for every attempt — is
+an auth backend, written once and used with any execution model:
+
+```python
+from action0.client import AuthAsyncBackend, OAuth2ClientCredentials
+from action0.client import RetryingAsyncBackend, RetryPolicy
+from action0.client.backends.aiohttp import AiohttpBackend
+
+auth = OAuth2ClientCredentials(
+    "https://auth.example.com/oauth2/token", "my-id", "my-secret", scopes=["items.read"]
+)
+backend = RetryingAsyncBackend(AuthAsyncBackend(AiohttpBackend(), auth), RetryPolicy())
+client = APIClient(backend, "https://api.example.com/v1")
+item = await client.send(GetItem(item_id=42))  # Item
+```
+
+The token is obtained on first use, shared by all concurrent requests
+(one token request, however many are waiting), renewed before it
+expires and replaced when the API rejects it. `JWTSigner` puts a freshly
+signed JWT on every attempt, a `Signer` or `TokenAuth` of your own
+covers other schemes — see the
+[guide](https://laughinjar.github.io/action0-client/usage/auth.html);
+[examples/sigv4.py](examples/sigv4.py) signs requests with AWS
+Signature Version 4.
+
 ### Instrumentation and testing
 
 Backends run `Hook`s (logging, metrics, tracing, request decoration)

@@ -163,13 +163,18 @@ SyncBackend: TypeAlias = Backend[Response]
 """A synchronous backend: ``send`` blocks and returns the
 :py:class:`~action0.req.response.Response` directly. Built-in
 implementations: :py:class:`~action0.client.backends.requests.RequestsBackend`,
-:py:class:`~action0.client.backends.httpx.HttpxBackend` and the test
+:py:class:`~action0.client.backends.httpx.HttpxBackend`,
+:py:class:`~action0.client.backends.httpx2.Httpx2Backend`,
+:py:class:`~action0.client.backends.urllib3.Urllib3Backend`,
+:py:class:`~action0.client.backends.urllib.UrllibBackend` and the test
 double :py:class:`~action0.client.testing.StubBackend`."""
 
 AsyncBackend: TypeAlias = Backend[Awaitable[Response]]
 """An asyncio backend: ``send`` returns an awaitable of the
 :py:class:`~action0.req.response.Response`. Built-in implementations:
-:py:class:`~action0.client.backends.httpx.AsyncHttpxBackend` and the test
+:py:class:`~action0.client.backends.httpx.AsyncHttpxBackend`,
+:py:class:`~action0.client.backends.httpx2.AsyncHttpx2Backend`,
+:py:class:`~action0.client.backends.aiohttp.AiohttpBackend` and the test
 double :py:class:`~action0.client.testing.AsyncStubBackend`."""
 
 DeferredBackend: TypeAlias = "Backend[Deferred[Response]]"

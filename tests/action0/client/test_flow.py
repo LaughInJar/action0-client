@@ -15,12 +15,14 @@ from twisted.internet.task import Clock
 from action0.client import APIClient
 from action0.client import APIError
 from action0.client import AsyncRunner
+from action0.client import AuthSyncBackend
 from action0.client import BackendT_co
 from action0.client import BaseDeferredBackend
 from action0.client import DeferredBackendWrapper
 from action0.client import DeferredRunner
 from action0.client import FutureRunner
 from action0.client import JsonOperation
+from action0.client import OAuth2ClientCredentials
 from action0.client import PayloadError
 from action0.client import RequestOptions
 from action0.client import RetryPolicy
@@ -250,6 +252,25 @@ class RunTestCase(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(client.run(all_items), [10, 11, 20, 21, 30, 31])
         self.assertEqual(client.run(all_items), [10, 11, 20, 21, 30, 31])
         self.assertEqual(len(stub.requests), 3)
+
+    def test_every_step_is_authenticated(self) -> None:
+        """
+        Test portable code over an auth backend: the token is obtained
+        once and every request of the code carries it.
+        """
+        seen: list[str] = []
+
+        def server(request: Request) -> Response:
+            if request.url.path == "/token":
+                seen.append("token request")
+                return Response(200, body='{"access_token": "t0k3n", "expires_in": 3600}')
+            seen.append(request.headers.get("Authorization", ""))
+            return listing(request)
+
+        auth = OAuth2ClientCredentials("https://auth.example.com/token", "id", "secret")
+        client = APIClient(AuthSyncBackend(StubBackend(server), auth), BASE_URL)
+        self.assertEqual(client.run(all_items), [10, 11, 20, 21, 30, 31])
+        self.assertEqual(seen, ["token request"] + ["Bearer t0k3n"] * 3)
 
     async def test_every_step_goes_through_the_wrappers_async(self) -> None:
         """

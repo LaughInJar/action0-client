@@ -19,6 +19,17 @@ behind an optional dependency), the test doubles in
 """
 
 from .api import APIClient
+from .auth import Auth
+from .auth import AuthAsyncBackend
+from .auth import AuthDeferredBackend
+from .auth import AuthSyncBackend
+from .auth import JWTSigner
+from .auth import OAuth2ClientCredentials
+from .auth import Signer
+from .auth import Token
+from .auth import TokenAuth
+from .auth import TokenError
+from .auth import jwt_encode
 from .backend import AsyncBackend
 from .backend import Backend
 from .backend import BackendT_co
@@ -81,6 +92,10 @@ __all__ = [
     "AsyncBackendWrapper",
     "AsyncCacheStore",
     "AsyncRunner",
+    "Auth",
+    "AuthAsyncBackend",
+    "AuthDeferredBackend",
+    "AuthSyncBackend",
     "Backend",
     "BackendT_co",
     "BaseAsyncBackend",
@@ -101,10 +116,12 @@ __all__ = [
     "FutureRunner",
     "FuturesBackend",
     "Hook",
+    "JWTSigner",
     "JsonOperation",
     "Location",
     "LoggingHook",
     "MemoryCache",
+    "OAuth2ClientCredentials",
     "Operation",
     "PayloadError",
     "RequestOptions",
@@ -113,11 +130,15 @@ __all__ = [
     "RetryingDeferredBackend",
     "RetryingSyncBackend",
     "SendResultT_co",
+    "Signer",
     "Steps",
     "SyncBackend",
     "SyncBackendWrapper",
     "SyncRunner",
     "TimeoutError",
+    "Token",
+    "TokenAuth",
+    "TokenError",
     "TransportError",
     "body",
     "follow",
@@ -125,6 +146,7 @@ __all__ = [
     "header",
     "json_body",
     "json_field",
+    "jwt_encode",
     "path_param",
     "query",
     "reserved_field_names",
