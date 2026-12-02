@@ -34,9 +34,20 @@ numbers follow [Semantic Versioning](https://semver.org/).
   carry their own authorization.
 - `examples/sigv4.py`: AWS Signature Version 4 as a `Signer`, checked
   against published test vectors.
+- `benchmarks/send_pipeline.py` measures what a send costs without the
+  network: the stages on their own, the whole pipeline over a backend
+  without I/O (sync and async), and the number of Python calls inside
+  the `action0` packages. A test holds a limit on that number, so a
+  change that makes sending more expensive does not go unnoticed.
 
 ### Changed
 
+- Building the request for an operation is about a fifth faster
+  (`Operation.as_request`: 11.6 to 9.2 µs for a GET with two query
+  parameters). The URL is copied once per request instead of twice, a
+  path template is parsed and encoded once instead of on every send,
+  and the `Params` for form fields is only made for operations that
+  have some. The requests are the same as before.
 - The documented stacking order of wrappers gains its innermost layer:
   cache → retry → throttle → auth → backend.
 - The documentation no longer recommends `APIClient.prepare()` for

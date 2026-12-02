@@ -38,6 +38,7 @@ the backend).
 
 import dataclasses
 import datetime
+import functools
 import json
 import string
 from abc import ABC
@@ -175,6 +176,28 @@ def _path_value(owner: str, name: str, text: str, allow_slash: bool) -> str:
     return "/".join(quote(segment, safe=_VALUE_SAFE) for segment in segments)
 
 
+@functools.lru_cache(maxsize=1024)
+def _template_parts(template: str) -> "tuple[tuple[str, str | None], ...]":
+    """
+    A path template taken apart: its literal texts, percent-encoded, each
+    with the placeholder that follows it.
+
+    Remembered per template, because a template is a class attribute
+    that never changes while its operation is sent again and again:
+    parsing it and encoding its literal text on every send was time
+    spent on producing the same answer. (Bounded all the same, in case
+    templates are made up at runtime.)
+
+    :param template: the path template, e.g. ``"/items/{item_id}"``
+    :return: pairs of encoded literal text and the name of the
+             placeholder after it (``None`` after the last text)
+    """
+    return tuple(
+        (quote(literal, safe=_TEMPLATE_SAFE), name)
+        for literal, name, _spec, _conversion in string.Formatter().parse(template)
+    )
+
+
 def _render_path(template: str, values: Mapping[str, str]) -> str:
     """
     Fill a path template with (already percent-encoded) parameter values.
@@ -184,8 +207,8 @@ def _render_path(template: str, values: Mapping[str, str]) -> str:
     :return: the percent-encoded path
     """
     parts: list[str] = []
-    for literal, name, _spec, _conversion in string.Formatter().parse(template):
-        parts.append(quote(literal, safe=_TEMPLATE_SAFE))
+    for literal, name in _template_parts(template):
+        parts.append(literal)
         if name is not None:
             parts.append(values[name])
     return "".join(parts)
@@ -469,7 +492,8 @@ class Operation(Generic[R_co], ABC):
         has_json_fields = False
         json_payload: Any = None
         has_json_payload = False
-        form_params = Params()
+        # made when the first form field turns up: most operations have none
+        form_params: "Params | None" = None
         has_form_fields = False
         raw_body: "BodyTypes | None" = None
 
@@ -503,17 +527,11 @@ class Operation(Generic[R_co], ABC):
                 json_payload = self.serialize_json_value(value)
                 has_json_payload = True
             elif spec.location is Location.FORM_FIELD:
+                if form_params is None:
+                    form_params = Params()
                 form_params.add(name, self.serialize_value(value))
             else:  # Location.BODY
                 raw_body = cast("BodyTypes", value)
-
-        # the operation path is always relative to the base URL
-        if self.path:
-            url = _joined(base, _render_path(self.path, path_values))
-        else:
-            url = base.copy()
-        for name, value_s in query_items:
-            url.query.add(name, value_s)
 
         request_body: "BodyTypes | None" = raw_body
         if has_json_payload or (has_json_fields and raw_body is None):
@@ -522,14 +540,36 @@ class Operation(Generic[R_co], ABC):
             if Header.CONTENT_TYPE not in headers:
                 headers.add(Header.CONTENT_TYPE, "application/json")
         elif has_form_fields and raw_body is None:
-            request_body = form_params.as_str()
+            # no Params: every form field is None, the form is empty
+            request_body = form_params.as_str() if form_params is not None else ""
             if Header.CONTENT_TYPE not in headers:
                 headers.add(Header.CONTENT_TYPE, "application/x-www-form-urlencoded")
 
         if self.accept is not None and Header.ACCEPT not in headers:
             headers.add(Header.ACCEPT, self.accept)
 
-        request = Request(url, self.method, headers=headers, body=request_body)
+        # The request makes its own copy of the base URL, and the path and
+        # the query are put into that copy. (Building the URL first and
+        # handing it to the request meant two copies of the URL, each with
+        # its two Params, for every request — a quarter of the time this
+        # method took.)
+        request = Request(base, self.method, headers=headers, body=request_body)
+        url = request.url
+        if self.path:
+            # the operation path is always relative to the base URL
+            encoded_path = _render_path(self.path, path_values)
+            if url.path_params:
+                # they belong to a path segment that is the last one no
+                # more — the general way of joining sorts that out
+                url = request.url = _joined(base, encoded_path)
+            else:
+                # what _joined() comes to for every other base: its path
+                # and the operation's, joined with exactly one "/" — also
+                # for a base without a path, which stands for the root
+                url.raw_path = f"{url.raw_path.rstrip('/')}/{encoded_path.lstrip('/')}"
+        for name, value_s in query_items:
+            url.query.add(name, value_s)
+
         if self.request_options is not None:
             self.request_options.apply(request)
         return request
