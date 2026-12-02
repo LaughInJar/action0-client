@@ -358,9 +358,10 @@ for chunk in response.body_producer().chunks():
   does not report this by itself when a body is read in chunks;
   {py:class}`~action0.client.backends.urllib.UrllibBackend` checks it.)
 - The {doc}`caching wrappers <caching>` never store streamed or spooled
-  bodies, and a {doc}`retry wrapper <retries>` that throws away a
-  transient streamed response leaves the connection cleanup to garbage
-  collection.
+  bodies. A {doc}`retry wrapper <retries>` closes a response it throws
+  away before it sends again: the connection of a streamed body is
+  released and the temporary file of a spooled one removed right then,
+  not whenever the garbage collector gets to it.
 - {py:class}`~action0.client.backends.twisted.TwistedBackend` preloads
   and spools, but has no streamed mode: a request asking for
   `BodyMode.STREAM` fails with a `ValueError` before anything is sent.

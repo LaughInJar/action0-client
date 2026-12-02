@@ -24,10 +24,18 @@ session.proxies.update({"https": "http://proxy.internal:3128"})
 backend = RequestsBackend(session)
 ```
 
-The counterparts: aiohttp takes `proxy=` per request or
-`trust_env=True` on the session; urllib respects the `HTTP(S)_PROXY`
-environment variables by default (or takes a
-`urllib.request.ProxyHandler`); for urllib3 pass a
+```python
+import aiohttp
+from action0.client.backends.aiohttp import AiohttpBackend
+
+# trust_env: the sessions honour the HTTP(S)_PROXY environment variables
+backend = AiohttpBackend(session_factory=lambda: aiohttp.ClientSession(trust_env=True))
+```
+
+(aiohttp also has a `proxy=` argument per request; the backend makes
+the requests, so that one is out of reach.) The other counterparts:
+urllib respects the `HTTP(S)_PROXY` environment variables by default (or
+takes a `urllib.request.ProxyHandler`); for urllib3 pass a
 `urllib3.ProxyManager` as the pool.
 
 ## Pagination
