@@ -20,9 +20,11 @@ from action0.client import TransportError
 from action0.client.backends.requests import RequestsBackend
 from action0.client.backends.requests import _merged_headers
 from action0.client.backends.requests import _request_data
+from action0.client.backends.requests import _SizedChunks
 from action0.req import Request
 from action0.req.body import BodyProducer
 from action0.req.body import BytesBody
+from action0.req.body import IterableBody
 
 
 class EchoHandler(BaseHTTPRequestHandler):
@@ -302,10 +304,46 @@ class ConversionTestCase(unittest.TestCase):
         assert streamed is not None and not isinstance(streamed, bytes)
         self.assertEqual(b"".join(streamed), b"chunked")
 
-    def test_streaming_body_is_an_iterator(self) -> None:
+    def test_streaming_body_without_a_length_is_an_iterator(self) -> None:
         """
-        Test that a producer body reaches requests as a chunk iterator
-        (which requests sends chunked).
+        Test that a producer body that cannot say how long it is reaches
+        requests as a bare chunk iterator (which requests sends chunked).
         """
-        chunks = _request_data(Request("https://example.com/", body=BytesBody(b"x")))
+        body = IterableBody(iter([b"x", b"y"]))
+        chunks = _request_data(Request("https://example.com/", body=body))
         self.assertIsInstance(chunks, Iterator)
+
+    def test_streaming_body_with_a_length_says_so(self) -> None:
+        """
+        Test that a producer body that knows its length reaches requests
+        as chunks WITH a length — the one form requests sends with a
+        ``Content-Length`` — and that the chunks can be read again (a
+        redirect that repeats the request does).
+        """
+        chunks = _request_data(Request("https://example.com/", body=BytesBody(b"abc")))
+        assert isinstance(chunks, _SizedChunks)
+        self.assertEqual(len(chunks), 3)
+        self.assertEqual(b"".join(chunks), b"abc")
+        self.assertEqual(b"".join(chunks), b"abc")
+
+    def test_the_length_the_request_announces_is_used(self) -> None:
+        """
+        Test a request with a ``Content-Length`` of its own: requests
+        ignores the header and asks the body object, so that is where
+        the number has to be.
+        """
+        request = Request(
+            "https://example.com/",
+            headers={"Content-Length": "2"},
+            body=IterableBody([b"x", b"y"]),
+        )
+        chunks = _request_data(request)
+        assert isinstance(chunks, _SizedChunks)
+        self.assertEqual(len(chunks), 2)
+
+    def test_an_empty_producer_is_sent_as_no_bytes(self) -> None:
+        """
+        Test a producer of nothing: requests reads a length of zero as
+        "unknown" and would send it chunked, so it gets empty bytes.
+        """
+        self.assertEqual(_request_data(Request("https://example.com/", body=BytesBody(b""))), b"")

@@ -31,6 +31,7 @@ from ..options import Timeout
 from ._body import CHUNK_SIZE
 from ._body import body_mode
 from ._body import deliver
+from ._body import length_header
 from ._headers import clean_headers
 from ._timeouts import DEFAULT_TIMEOUT as _DEFAULT_TIMEOUT
 from ._timeouts import UNSET
@@ -468,6 +469,11 @@ def _merged_headers(request: Request) -> dict[str, str]:
         # none. This is the label that says the same as none: just bytes
         # (RFC 9110, section 8.3).
         headers[Header.CONTENT_TYPE] = "application/octet-stream"
+    # a producer body that knows its length: with the header, http.client
+    # sends it as it is instead of chunked
+    length = length_header(request)
+    if length is not None:
+        headers[length[0]] = length[1]
     return headers
 
 
@@ -475,7 +481,8 @@ def _request_data(request: Request) -> "bytes | Iterator[bytes] | None":
     """
     The request body in the form urllib sends most faithfully: in-memory
     bodies as bytes, streaming producers as their chunk iterator
-    (http.client sends iterables without a length chunked).
+    (http.client sends iterables chunked, unless the headers announce
+    their length).
 
     :param request: the request whose body to convert
     :return: the body for ``urllib.request.Request(data=...)``

@@ -19,6 +19,7 @@ from action0.client.backends.urllib3 import _request_data
 from action0.req import Request
 from action0.req.body import BodyProducer
 from action0.req.body import BytesBody
+from action0.req.body import IterableBody
 
 
 class EchoHandler(BaseHTTPRequestHandler):
@@ -257,6 +258,20 @@ class ConversionTestCase(unittest.TestCase):
         """
         request = Request("https://example.com/", headers=[("X-A", ["1", "2"]), ("X-B", "3")])
         self.assertEqual(_merged_headers(request), {"X-A": "1, 2", "X-B": "3"})
+
+    def test_merged_headers_announce_the_length_of_a_producer(self) -> None:
+        """
+        Test that a body that is produced and knows its length gets its
+        ``Content-Length`` on the way to urllib3 — and only such a body:
+        bytes are measured by the library, an iterator cannot be.
+        """
+        sized = Request("https://example.com/", headers={"X-A": "1"}, body=BytesBody(b"abc"))
+        self.assertEqual(_merged_headers(sized)["Content-Length"], "3")
+        self.assertNotIn("Content-Length", sized.headers)
+        for body in (b"abc", IterableBody(iter([b"abc"]))):
+            with self.subTest(body=type(body).__name__):
+                request = Request("https://example.com/", body=body)
+                self.assertNotIn("Content-Length", _merged_headers(request))
 
     def test_request_data_forms(self) -> None:
         """

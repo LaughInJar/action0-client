@@ -13,9 +13,11 @@ from typing import Callable
 from typing import Iterable
 from typing import Iterator
 
+from action0.req import Header
 from action0.req import Request
 from action0.req import Response
 from action0.req.body import AsyncIterableBody
+from action0.req.body import BodyProducer
 from action0.req.body import BodyTypes
 from action0.req.body import IterableBody
 from action0.req.body import SpooledBody
@@ -50,6 +52,77 @@ def body_mode(request: Request, stream_default: bool) -> BodyMode:
     if chosen is not None:
         return chosen
     return BodyMode.STREAM if stream_default else BodyMode.PRELOAD
+
+
+def body_length(request: Request) -> "int | None":
+    """
+    The number of bytes a request's producer body will have, if it is to
+    be announced: the ``Content-Length`` the request sets itself, else
+    what the producer says.
+
+    The HTTP libraries send a body that comes as a chunk iterator with
+    chunked transfer encoding — they cannot know how long it will be.
+    The producer often does (a file, a form with files), and an upload
+    without a ``Content-Length`` is refused by a fair number of servers
+    and proxies. So where the length is known, the backends announce it.
+
+    :param request: the request about to be sent
+    :return: the length to send the body with; ``None`` if there is no
+             producer body (the library measures bytes itself), if the
+             producer does not know its length, or if the request asks
+             for chunked encoding with a ``Transfer-Encoding`` header of
+             its own
+    """
+    body = request.body
+    if body is None or isinstance(body, (bytes, str)):
+        return None
+    return producer_length(request, body)
+
+
+def producer_length(request: Request, producer: BodyProducer) -> "int | None":
+    """
+    The rule behind :py:func:`body_length`, for a body that is at hand
+    as a producer — also for a backend whose library takes EVERY body
+    that way (Twisted), in-memory ones included.
+
+    :param request: the request about to be sent
+    :param producer: its body
+    :return: the length to announce; ``None`` to send the body chunked —
+             because the request asks for that with a
+             ``Transfer-Encoding`` header, or because nobody knows the
+             length
+    """
+    headers = request.headers
+    if Header.TRANSFER_ENCODING in headers:
+        return None
+    declared = headers.get(Header.CONTENT_LENGTH)
+    if declared is not None:
+        declared = declared.strip()
+        # not a number: left for the library (or the server) to complain about
+        return int(declared) if declared.isdecimal() else None
+    return producer.content_length()
+
+
+def length_header(request: Request) -> "tuple[str, str] | None":
+    """
+    The ``Content-Length`` line a backend adds to the headers it hands
+    to its library, for a producer body that knows its length (see
+    :py:func:`body_length`). The request itself is not changed: hooks
+    and signers see it as it was built.
+
+    :param request: the request about to be sent
+    :return: the header line; ``None`` if there is nothing to add —
+             also when the request sets the header itself
+    """
+    body = request.body
+    if body is None or isinstance(body, (bytes, str)):
+        # asked for EVERY request by the backends that build a header
+        # mapping: the usual request ends here, without a further call
+        return None
+    length = body_length(request)
+    if length is None or Header.CONTENT_LENGTH in request.headers:
+        return None
+    return (Header.CONTENT_LENGTH, str(length))
 
 
 def spool_memory(request: Request) -> int:

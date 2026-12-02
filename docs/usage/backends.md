@@ -54,6 +54,10 @@ request behaves the same whichever one sends it:
   body that is delimited by the end of the connection (no
   `Content-Length`, not chunked) like the other backends do, instead of
   failing with Twisted's `PartialDownloadError`.
+- A request body that is produced while it is sent (a file, a spooled
+  body) goes out with a `Content-Length` when the producer knows its
+  length. The HTTP libraries would send every such body chunked; see
+  {ref}`uploads <uploads>`.
 - A response header that is continued on the next line (an obsolete line
   fold) arrives as one line from every backend.
 

@@ -154,6 +154,75 @@ class SendTestCase(unittest.TestCase):
         self.assertIsInstance(producer, _RequestBodyProducer)
         self.assertEqual(producer.length, 4)
 
+    def framing(
+        self, body: Any, **headers: str
+    ) -> "tuple[Any, list[str] | None, list[str] | None]":
+        """
+        Send an upload through the fake agent.
+
+        :param body: the request body
+        :param headers: request headers, with ``_`` for ``-``
+        :return: the length of the body producer the agent got, and the
+                 ``Content-Length`` and ``Transfer-Encoding`` lines
+                 among the headers it got
+        """
+        named = {name.replace("_", "-"): value for name, value in headers.items()}
+        backend = self.backend(FakeTwistedResponse())
+        request = Request("https://x.example/", "PUT", headers=named, body=body)
+        deferred_result(backend.send(request))
+        sent, producer = self.agent.calls[0][2:4]
+        return (
+            producer.length,
+            sent.getRawHeaders("Content-Length"),
+            sent.getRawHeaders("Transfer-Encoding"),
+        )
+
+    def test_a_body_is_framed_by_its_producer(self) -> None:
+        """
+        Test the usual case: the producer's length is what Twisted
+        announces — a number, or "unknown" for a chunked body — and no
+        framing header is handed over next to it.
+        """
+        spool = SpooledBody()
+        self.addCleanup(spool.close)
+        spool.write(b"abcde")
+        self.assertEqual(self.framing(spool), (5, None, None))
+        unsized = IterableBody(iter([b"abc", b"de"]))
+        self.assertEqual(self.framing(unsized), (UNKNOWN_LENGTH, None, None))
+
+    def test_a_request_can_ask_for_chunked(self) -> None:
+        """
+        Test a request with a ``Transfer-Encoding`` header of its own:
+        the body is sent chunked though its length is known, and Twisted
+        alone writes the header (two lines of it would not be chunked
+        encoding any more).
+        """
+        self.assertEqual(
+            self.framing(b"abcde", Transfer_Encoding="chunked"), (UNKNOWN_LENGTH, None, None)
+        )
+
+    def test_a_length_the_request_sets_is_used(self) -> None:
+        """
+        Test a request with a ``Content-Length`` of its own: it is the
+        length Twisted announces — also where the body cannot say — and
+        the line is not sent a second time.
+        """
+        unsized = IterableBody(iter([b"abc", b"de"]))
+        self.assertEqual(self.framing(unsized, Content_Length="5"), (5, None, None))
+        self.assertEqual(self.framing(b"abcde", Content_Length="5"), (5, None, None))
+
+    def test_headers_of_a_request_without_a_body_are_untouched(self) -> None:
+        """
+        Test that the rule is about bodies: without one, nothing is
+        left out.
+        """
+        backend = self.backend(FakeTwistedResponse())
+        request = Request("https://x.example/", "POST", headers={"Content-Length": "0"})
+        deferred_result(backend.send(request))
+        sent, producer = self.agent.calls[0][2:4]
+        self.assertIsNone(producer)
+        self.assertEqual(sent.getRawHeaders("Content-Length"), ["0"])
+
     def test_non_ascii_urls_are_encoded(self) -> None:
         """
         Test IDNA and percent-encoding on the wire.
@@ -337,6 +406,37 @@ class HeaderConversionTestCase(unittest.TestCase):
         self.assertEqual(headers.getRawHeaders("X-A"), ["1", "2"])
         self.assertEqual(headers.getRawHeaders("content-type"), ["text/x"])
 
+    def test_the_framing_header_twisted_writes_is_left_out(self) -> None:
+        """
+        Test the line Twisted writes itself for a request with a body:
+        the request's own would be sent in addition, so it is left out —
+        whichever of the two Twisted writes, and only that one.
+        """
+        sized = Request("https://example.com/", headers={"Content-Length": "5", "X-A": "1"})
+        headers = _twisted_headers(sized, "content-length")
+        self.assertFalse(headers.hasHeader("Content-Length"))
+        self.assertEqual(headers.getRawHeaders("X-A"), ["1"])
+        chunked = Request("https://example.com/", headers={"Transfer-Encoding": " Chunked "})
+        self.assertFalse(
+            _twisted_headers(chunked, "transfer-encoding").hasHeader("Transfer-Encoding")
+        )
+        # without a body Twisted frames nothing: the headers stay whole
+        self.assertEqual(_twisted_headers(sized).getRawHeaders("Content-Length"), ["5"])
+
+    def test_what_twisted_does_not_write_is_passed_on(self) -> None:
+        """
+        Test the lines that stay: a transfer encoding beyond plain
+        "chunked" (leaving it out would drop the other encoding), and a
+        ``Content-Length`` that is no number next to a chunked body —
+        both for the server to judge.
+        """
+        encoded = Request("https://example.com/", headers={"Transfer-Encoding": "gzip, chunked"})
+        headers = _twisted_headers(encoded, "transfer-encoding")
+        self.assertEqual(headers.getRawHeaders("Transfer-Encoding"), ["gzip, chunked"])
+        odd = Request("https://example.com/", headers={"Content-Length": "many"})
+        headers = _twisted_headers(odd, "transfer-encoding")
+        self.assertEqual(headers.getRawHeaders("Content-Length"), ["many"])
+
 
 class ConsumerStub:
     """Collects everything written to it."""
@@ -357,20 +457,20 @@ class RequestBodyProducerTestCase(unittest.TestCase):
         """
         Test that a sized body advertises its length.
         """
-        self.assertEqual(_RequestBodyProducer(BytesBody(b"12345")).length, 5)
+        self.assertEqual(_RequestBodyProducer(BytesBody(b"12345"), 5).length, 5)
 
     def test_unknown_length(self) -> None:
         """
         Test that an unsized body advertises UNKNOWN_LENGTH (chunked).
         """
-        producer = _RequestBodyProducer(IterableBody([b"a", b"b"]))
+        producer = _RequestBodyProducer(IterableBody([b"a", b"b"]), None)
         self.assertIs(producer.length, UNKNOWN_LENGTH)
 
     def test_write_loop_writes_all_chunks(self) -> None:
         """
         Test the cooperative write loop chunk by chunk.
         """
-        producer = _RequestBodyProducer(IterableBody([b"a", b"b", b"c"]))
+        producer = _RequestBodyProducer(IterableBody([b"a", b"b", b"c"]), None)
         consumer = ConsumerStub()
         steps = list(producer._write(consumer))
         self.assertEqual(consumer.written, [b"a", b"b", b"c"])
@@ -390,7 +490,7 @@ class RequestBodyProducerTestCase(unittest.TestCase):
         """
         Test pause/resume/stop before production started.
         """
-        producer = _RequestBodyProducer(BytesBody(b"x"))
+        producer = _RequestBodyProducer(BytesBody(b"x"), 1)
         producer.pauseProducing()
         producer.resumeProducing()
         producer.stopProducing()

@@ -16,8 +16,10 @@ from action0.client import TimeoutError
 from action0.client import TransportError
 from action0.client import query
 from action0.client.backends.aiohttp import AiohttpBackend
+from action0.client.backends.aiohttp import _asks_for_chunked
 from action0.req import Request
 from action0.req.body import BodyProducer
+from action0.req.body import IterableBody
 
 
 class EchoHandler(BaseHTTPRequestHandler):
@@ -227,3 +229,39 @@ class AiohttpBackendTestCase(unittest.IsolatedAsyncioTestCase):
             client = APIClient(backend, self.base_url)
             seen = await client.send(Ping(q="x"))
         self.assertEqual(seen["path"], "/ping?q=x")
+
+
+class ChunkedHeaderTestCase(unittest.TestCase):
+    """
+    unit tests for the rule that keeps a ``Transfer-Encoding: chunked``
+    header of the request away from aiohttp
+    """
+
+    def request(self, **headers: str) -> Request:
+        """
+        :param headers: request headers, with ``_`` for ``-``
+        :return: an upload request with them
+        """
+        named = {name.replace("_", "-"): value for name, value in headers.items()}
+        body = IterableBody(iter([b"abc"]))
+        return Request("https://api.example.com/upload", method="POST", headers=named, body=body)
+
+    def test_a_plain_chunked_header_is_recognized(self) -> None:
+        """
+        Test the one case the backend handles itself: the header asks
+        for chunked and nothing else, however it is spelled.
+        """
+        for value in ("chunked", "Chunked", " chunked "):
+            with self.subTest(value=value):
+                self.assertTrue(_asks_for_chunked(self.request(Transfer_Encoding=value)))
+
+    def test_everything_else_is_left_to_aiohttp(self) -> None:
+        """
+        Test what is passed on untouched: no such header, a transfer
+        encoding beyond chunked (dropping the line would drop the
+        other encoding too), and a request that names a length as well.
+        """
+        self.assertFalse(_asks_for_chunked(self.request()))
+        self.assertFalse(_asks_for_chunked(self.request(Transfer_Encoding="gzip, chunked")))
+        both = self.request(Transfer_Encoding="chunked", Content_Length="3")
+        self.assertFalse(_asks_for_chunked(both))

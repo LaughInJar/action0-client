@@ -79,6 +79,19 @@ numbers follow [Semantic Versioning](https://semver.org/).
 
 ### Changed
 
+- A request body that is produced while it is sent and knows its length
+  — a `FileBody`, a `SpooledBody`, any `BodyProducer` whose
+  `content_length()` is a number — is sent with a `Content-Length` now.
+  Every backend but `TwistedBackend` sent such a body with chunked
+  transfer encoding, which a fair number of servers and proxies refuse
+  for uploads. A producer that does not know its length is sent chunked
+  as before, and a request with a `Transfer-Encoding` header of its own
+  keeps getting what it asks for. The request object is not changed:
+  the header is added where the request is handed to the HTTP library.
+  - To look out for: a producer class of your own whose
+    `content_length()` is not the number of bytes it gives. That went
+    unnoticed while the body was chunked and is a malformed request
+    now.
 - A backend's `timeout=<number>` means the same everywhere now: that
   many seconds to connect, and no silence of the server longer than
   that (`Timeout(connect=n, read=n)`). On `AiohttpBackend` and
@@ -114,6 +127,20 @@ numbers follow [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- `RequestsBackend` sent a request no server could read when the request
+  had a `Content-Length` header of its own and a body from an iterable:
+  requests announced chunked transfer encoding next to the header and
+  then sent the body unchunked. The body is sent with that length now.
+- `AiohttpBackend` failed with aiohttp's `ValueError` ("chunked can not
+  be set if "Transfer-Encoding: chunked" header is set") for a request
+  with that header and a producer body. It is sent chunked now.
+- `TwistedBackend` sent contradictory headers for a request with a body
+  and a `Content-Length` or `Transfer-Encoding` header of its own:
+  Twisted writes the framing header itself and sent the request's line
+  in addition — `Content-Length` twice, or `Content-Length` next to
+  `Transfer-Encoding: chunked` with a body that matched only one of
+  them. The request's header decides how the body is sent now, as on
+  the other backends, and is sent once.
 - A send no longer leaves reference cycles behind. Until now every
   `APIClient.send` tied the request, the response, its body and the
   parsed result into a cycle (the parse step travelling on the request
