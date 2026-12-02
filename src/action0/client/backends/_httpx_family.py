@@ -39,6 +39,7 @@ from ._body import CHUNK_SIZE
 from ._body import adeliver
 from ._body import body_mode
 from ._body import deliver
+from ._body import length_header
 from ._loops import LoopBound
 from ._loops import PerLoop
 from ._timeouts import DEFAULT_TIMEOUT as _DEFAULT_TIMEOUT
@@ -91,6 +92,11 @@ def _request_arguments(request: Request, async_: bool) -> dict[str, Any]:
             arguments["content"] = request.body_bytes()
         else:
             arguments["content"] = request.body.achunks() if async_ else request.body.chunks()
+            # a producer that knows its length: with the header, the
+            # library sends the chunks as they are instead of chunked
+            length = length_header(request)
+            if length is not None:
+                arguments["headers"].append(length)
     return arguments
 
 

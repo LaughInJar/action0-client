@@ -34,6 +34,7 @@ from twisted.web.iweb import UNKNOWN_LENGTH
 from twisted.web.iweb import IBodyProducer
 from zope.interface import implementer  # type: ignore[import-untyped]
 
+from action0.req import Header
 from action0.req import Request
 from action0.req import Response
 from action0.req.body import BodyProducer
@@ -50,6 +51,7 @@ from ..options import RequestOptions
 from ..options import Timeout
 from ._body import body_mode
 from ._body import new_spool
+from ._body import producer_length
 from ._body import spool_memory
 from ._timeouts import UNSET
 from ._timeouts import Unset
@@ -76,11 +78,14 @@ class _RequestBodyProducer:
     Twisted's own ``FileBodyProducer``.
     """
 
-    def __init__(self, producer: BodyProducer) -> None:
+    def __init__(self, producer: BodyProducer, length: int | None) -> None:
         """
         :param producer: the body producer to stream
+        :param length: the number of bytes to announce — Twisted then
+                       writes the ``Content-Length`` and checks that
+                       exactly that much is produced; ``None`` for a
+                       body sent chunked
         """
-        length = producer.content_length()
         self.length = UNKNOWN_LENGTH if length is None else length
         self._producer = producer
         self._task: CooperativeTask[Iterator[None]] | None = None
@@ -344,17 +349,37 @@ def _timed_out(error: Exception) -> bool:
     return any(isinstance(getattr(reason, "value", None), _TIMEOUTS) for reason in reasons)
 
 
-def _twisted_headers(request: Request) -> TwistedHeaders:
+_LENGTH_FIELD = Header.CONTENT_LENGTH.lower()
+_ENCODING_FIELD = Header.TRANSFER_ENCODING.lower()
+
+
+def _twisted_headers(request: Request, written: str | None = None) -> TwistedHeaders:
     """
     The request headers as Twisted's ``Headers``, line by line so multiple
     lines per field stay intact. (``Agent`` adds the ``Host`` header from
     the URL itself if none is set.)
 
+    For a request with a body, Twisted writes the header that frames it
+    — ``Content-Length`` or ``Transfer-Encoding: chunked``, depending on
+    the length of the body producer — and writes the request's headers
+    in addition. A request that sets that header itself would go out
+    with the line twice, so the request's own is left out: it has done
+    its work by deciding the producer's length
+    (:py:func:`~action0.client.backends._body.producer_length`).
+
     :param request: the request whose headers to convert
+    :param written: the lower-case name of the framing header Twisted
+                    writes for this request's body; ``None`` for a
+                    request without a body
     :return: the converted headers
     """
     headers = TwistedHeaders()
     for name, value in request.headers.as_lines():
+        if written is not None and name.lower() == written:
+            # of the transfer encodings only plain "chunked" is what
+            # Twisted writes; anything else is passed on as it is
+            if written == _LENGTH_FIELD or value.strip().lower() == "chunked":
+                continue
         headers.addRawHeader(name, value)
     return headers
 
@@ -504,12 +529,24 @@ class TwistedBackend(BaseDeferredBackend):
             timeout = own.over(timeout)
         total = seconds(timeout.total)
         body = request.body_producer()
-        producer = _RequestBodyProducer(body) if body is not None else None
+        if body is None:
+            producer = None
+            headers = _twisted_headers(request)
+        else:
+            # the same rule as on the other backends: the request's own
+            # Content-Length or Transfer-Encoding header decides, else
+            # the body does. Twisted writes the header itself, from the
+            # producer's length.
+            length = producer_length(request, body)
+            producer = _RequestBodyProducer(body, length)
+            headers = _twisted_headers(
+                request, _ENCODING_FIELD if length is None else _LENGTH_FIELD
+            )
         deferred = self._agent.request(
             request.method.encode("ascii"),
             # as_str() percent-encodes and IDNA-encodes, so ascii is safe
             request.url.as_str().encode("ascii"),
-            _twisted_headers(request),
+            headers,
             # ty ignore: it cannot see that @implementer(IBodyProducer)
             # classes provide the zope interface
             producer,  # ty: ignore[invalid-argument-type]

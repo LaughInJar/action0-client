@@ -12,6 +12,7 @@ from typing import Iterable
 
 import aiohttp
 
+from action0.req import Header
 from action0.req import Request
 from action0.req import Response
 from action0.req.body import BodyTypes
@@ -25,6 +26,7 @@ from ..options import Timeout
 from ._body import CHUNK_SIZE
 from ._body import adeliver
 from ._body import body_mode
+from ._body import length_header
 from ._loops import LoopBound
 from ._loops import PerLoop
 from ._timeouts import DEFAULT_TIMEOUT as _DEFAULT_TIMEOUT
@@ -73,6 +75,24 @@ def _library_timeout(
     if own is not None and hasattr(own, "ceil_threshold"):
         parts["ceil_threshold"] = own.ceil_threshold
     return aiohttp.ClientTimeout(**parts)
+
+
+_CHUNKED_FIELD = Header.TRANSFER_ENCODING.lower()
+"""The name of the header line aiohttp wants to write itself."""
+
+
+def _asks_for_chunked(request: Request) -> bool:
+    """
+    :param request: a request with a producer body
+    :return: whether the request asks for chunked transfer encoding and
+             nothing else with a ``Transfer-Encoding`` header of its own
+             — what aiohttp does anyway for such a body, but will not be
+             told. (Any other value is passed on, for aiohttp to judge.)
+    """
+    headers = request.headers
+    if Header.CONTENT_LENGTH in headers:
+        return False
+    return (headers.get(Header.TRANSFER_ENCODING) or "").strip().lower() == "chunked"
 
 
 class AiohttpBackend(BaseAsyncBackend):
@@ -217,11 +237,23 @@ class AiohttpBackend(BaseAsyncBackend):
         :return: (an awaitable of) the response
         """
         body: Any = None
+        # a list of pairs keeps multiple lines per field intact
+        headers = request.headers.as_lines()
         if request.body is not None:
             if isinstance(request.body, (bytes, str)):
                 body = request.body_bytes()
             else:
                 body = request.body.achunks()
+                # a producer that knows its length: with the header,
+                # aiohttp sends the chunks as they are instead of chunked
+                length = length_header(request)
+                if length is not None:
+                    headers.append(length)
+                elif _asks_for_chunked(request):
+                    # aiohttp chunks a body without a length by itself and
+                    # REFUSES the header that asks for just that
+                    # (ValueError): leave the line out, aiohttp writes it
+                    headers = [line for line in headers if line[0].lower() != _CHUNKED_FIELD]
 
         mode = body_mode(request, self._stream)
         session = await self.current_session()
@@ -239,8 +271,7 @@ class AiohttpBackend(BaseAsyncBackend):
         sending = session.request(
             request.method,
             request.url.as_str(),
-            # a list of pairs keeps multiple lines per field intact
-            headers=request.headers.as_lines(),
+            headers=headers,
             data=body,
             allow_redirects=self._follow_redirects,
             **arguments,

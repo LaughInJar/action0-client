@@ -11,6 +11,7 @@ from typing import Iterator
 import requests
 import urllib3
 
+from action0.req import BodyProducer
 from action0.req import Request
 from action0.req import Response
 from action0.req.body import BodyTypes
@@ -22,6 +23,7 @@ from ..hooks import Hook
 from ..options import BodyMode
 from ..options import Timeout
 from ._body import CHUNK_SIZE
+from ._body import body_length
 from ._body import body_mode
 from ._body import deliver
 from ._headers import clean_headers
@@ -302,20 +304,62 @@ def _merged_headers(request: Request) -> dict[str, str]:
     return {name: ", ".join(values) for name, values in request.headers.as_dict().items()}
 
 
-def _request_data(request: Request) -> "bytes | Iterator[bytes] | None":
+class _SizedChunks:
+    """
+    The chunks of a producer body together with their total length — the
+    one form in which requests sends a streamed body with a
+    ``Content-Length``. requests asks the body object for its length and
+    ignores the header: an iterator without one is announced as chunked
+    even when the headers carry a ``Content-Length``, and then sent
+    unchunked, which no server can read.
+    """
+
+    def __init__(self, body: BodyProducer, length: int) -> None:
+        """
+        :param body: the producer
+        :param length: the number of bytes it produces
+        """
+        self._body = body
+        self._length = length
+
+    def __iter__(self) -> Iterator[bytes]:
+        """
+        :return: the producer's chunks — read anew for every iteration,
+                 so a body that can be read again is also there for a
+                 redirect that repeats the request
+        """
+        return iter(self._body.chunks())
+
+    def __len__(self) -> int:
+        """
+        :return: the total number of bytes
+        """
+        return self._length
+
+
+def _request_data(request: Request) -> "bytes | Iterator[bytes] | _SizedChunks | None":
     """
     The request body in the form requests sends most faithfully: in-memory
-    bodies as bytes, streaming producers as their chunk iterator (sent
-    chunked).
+    bodies as bytes, streaming producers as their chunk iterator — with
+    their length where it is known (sent with a ``Content-Length``),
+    bare otherwise (sent chunked).
 
     :param request: the request whose body to convert
     :return: the body for ``requests.Request(data=...)``
     """
-    if request.body is None:
+    body = request.body
+    if body is None:
         return None
-    if isinstance(request.body, (bytes, str)):
+    if isinstance(body, (bytes, str)):
         return request.body_bytes()
-    return request.body.chunks()
+    length = body_length(request)
+    if length is None:
+        return body.chunks()
+    if length == 0:
+        # requests takes an empty sized body for "no length known" and
+        # falls back to chunked: plain empty bytes say it right
+        return b""
+    return _SizedChunks(body, length)
 
 
 def _response_headers(answer: requests.Response) -> list[tuple[str, str]]:

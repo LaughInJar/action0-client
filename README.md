@@ -215,6 +215,38 @@ Streamed bodies are saved with `response.save_body(path, append=True)`,
 which makes HTTP Range-resumable downloads a short loop — see the
 [guide](https://laughinjar.github.io/action0-client/usage/streaming.html).
 
+### Uploads
+
+A request body can be produced while it is sent — a `FileBody`, a
+`SpooledBody`, an iterable of chunks. A producer that knows its length
+is sent with a `Content-Length` on every backend, one that does not is
+sent chunked; a request that sets `Content-Length` or
+`Transfer-Encoding` itself gets what it asks for.
+
+```python
+from action0.client import Operation, body, path_param
+from action0.req import FileBody, Response
+from action0.req.body import BodyProducer
+
+
+class UploadExport(Operation[None]):
+    method = "PUT"
+    path = "/exports/{name}"
+
+    name: str = path_param()
+    content: BodyProducer = body()
+
+    def load(self, response: Response) -> None:
+        return None
+
+
+client.send(UploadExport(name="daily.csv", content=FileBody("daily.csv")))
+# PUT /v1/exports/daily.csv with Content-Length: the size of the file
+```
+
+See the
+[guide](https://laughinjar.github.io/action0-client/usage/operations.html#uploads).
+
 ### Timeouts
 
 A timeout has three parts that mean the same on every backend —

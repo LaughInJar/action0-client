@@ -208,6 +208,89 @@ class SearchProducts(RpcOperation):
     limit: int = 30
 ```
 
+(uploads)=
+## Uploads
+
+A body that should not be held in memory is passed as a *producer*, and
+read in pieces while it is sent: a
+{py:class}`~action0.req.body.FileBody` (a path or an open file), a
+{py:class}`~action0.req.body.SpooledBody`, an
+{py:class}`~action0.req.body.IterableBody` or
+{py:class}`~action0.req.body.AsyncIterableBody` over chunks — or a class
+of your own with the three methods of
+{py:class}`~action0.req.body.BodyProducer`.
+
+```python
+from collections.abc import Iterator
+
+from action0.client import Operation
+from action0.client import body
+from action0.client import header
+from action0.client import path_param
+from action0.req import FileBody
+from action0.req import IterableBody
+from action0.req import Response
+from action0.req.body import BodyProducer
+
+
+class UploadExport(Operation[None]):
+    method = "PUT"
+    path = "/exports/{name}"
+
+    name: str = path_param()
+    content: BodyProducer = body()
+
+    def load(self, response: Response) -> None:
+        return None
+
+
+client.send(UploadExport(name="daily.csv", content=FileBody("daily.csv")))
+# PUT /v1/exports/daily.csv
+# Content-Length: 1048576
+```
+
+How such a body is framed depends on one thing — whether the producer
+can say how long it is (its `content_length()`):
+
+| The producer | is sent with |
+| --- | --- |
+| knows its length: a file, a spooled body | `Content-Length` |
+| does not: an iterable, a pipe | `Transfer-Encoding: chunked` |
+
+That is the same on every backend. It matters because a fair number of
+servers and proxies refuse a chunked upload, or one without a
+`Content-Length`.
+
+A request that sets one of the two headers itself gets what it asks
+for. For chunks from a generator whose total you know, say it:
+
+```python
+class UploadRows(UploadExport):
+    size: "int | None" = header(name="Content-Length", default=None)
+
+
+def rows() -> Iterator[bytes]:
+    yield b"id,name\n"
+    yield b"1,Thing\n"
+
+
+client.send(UploadExport(name="rows.csv", content=IterableBody(rows())))
+# Transfer-Encoding: chunked
+client.send(UploadRows(name="rows.csv", content=IterableBody(rows()), size=16))
+# Content-Length: 16
+```
+
+Likewise, a `Transfer-Encoding: chunked` header on the request sends a
+file chunked.
+
+The length has to be true. A producer of your own that announces more
+or fewer bytes than it gives makes a request no server can read; what
+happens then — an error of the HTTP library, a timeout, a `400` —
+depends on the library and the server.
+
+A body that can be read only once (a generator, a pipe) is not sent
+again by a {doc}`retrying backend <retries>`.
+
 ## Response handling
 
 `parse()` = `check()` + `load()`:

@@ -26,6 +26,7 @@ from ..options import Timeout
 from ._body import CHUNK_SIZE
 from ._body import body_mode
 from ._body import deliver
+from ._body import length_header
 from ._headers import clean_headers
 from ._timeouts import DEFAULT_TIMEOUT as _DEFAULT_TIMEOUT
 from ._timeouts import UNSET
@@ -278,17 +279,24 @@ def _merged_headers(request: Request) -> dict[str, str]:
     one field are merged into a single comma-separated value (RFC 9110
     list syntax).
 
+    A producer body that knows its length gets its ``Content-Length``
+    here: urllib3 then sends it as it is instead of chunked.
+
     :param request: the request whose headers to convert
     :return: the headers as a plain dictionary
     """
-    return {name: ", ".join(values) for name, values in request.headers.as_dict().items()}
+    headers = {name: ", ".join(values) for name, values in request.headers.as_dict().items()}
+    length = length_header(request)
+    if length is not None:
+        headers[length[0]] = length[1]
+    return headers
 
 
 def _request_data(request: Request) -> "bytes | Iterator[bytes] | None":
     """
     The request body in the form urllib3 sends most faithfully: in-memory
     bodies as bytes, streaming producers as their chunk iterator (sent
-    chunked).
+    chunked, unless the headers announce its length).
 
     :param request: the request whose body to convert
     :return: the body for ``urlopen(body=...)``
