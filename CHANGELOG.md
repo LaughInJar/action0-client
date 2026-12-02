@@ -139,6 +139,12 @@ numbers follow [Semantic Versioning](https://semver.org/).
   number 30.0).
 - On `RequestsBackend`, a read timeout while a body is being read is a
   `TimeoutError` now; it surfaced as a plain `TransportError`.
+- action0-req 0.3.1 (was 0.3.0) and action0-url 0.2.2 (was 0.2.1) are
+  required. action0-req 0.3.1 provides the `MultipartBody` behind
+  `multipart_field()`, and the two releases make headers and URLs
+  cheaper: what this library adds to a request, apart from the network
+  and the JSON decoding, drops from about 32 to 21 µs (223 to 103
+  Python calls for a GET with two query parameters).
 - Building the request for an operation is about a fifth faster
   (`Operation.as_request`: 11.6 to 9.2 µs for a GET with two query
   parameters). The URL is copied once per request instead of twice, a
