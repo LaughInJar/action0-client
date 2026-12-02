@@ -45,11 +45,9 @@ class DownloadExport(Operation[BodyProducer]):
     ...
 ```
 
-Every backend that does its own I/O supports all three modes — except
-{py:class}`~action0.client.backends.twisted.TwistedBackend`, which
-preloads and spools but cannot stream (see *What to know* below).
-The backends' `stream=True` constructor argument makes `STREAM` the
-default of that backend; a request's own option still wins.
+Every backend that does its own I/O supports all three modes. The
+backends' `stream=True` constructor argument makes `STREAM` the default
+of that backend; a request's own option still wins.
 
 ## Closing responses
 
@@ -77,6 +75,45 @@ sync accessors `chunks()` / `body_bytes()` / `body_str()` raise
 {py:meth}`~action0.req.response.Response.asave_body` writes it to a file
 without blocking the event loop: the file operations run in a worker
 thread.
+
+On {py:class}`~action0.client.backends.twisted.TwistedBackend` the body
+is an `AsyncIterableBody` as well, read in a coroutine that Twisted
+runs:
+
+```python
+from twisted.internet.defer import ensureDeferred
+
+from action0.client import BodyMode
+from action0.client import Client
+from action0.client import RequestOptions
+from action0.client.backends.twisted import TwistedBackend
+from action0.req import Request
+
+client = Client(TwistedBackend())
+
+
+async def tail() -> None:
+    request = Request("https://api.example.com/feed")
+    RequestOptions(body=BodyMode.STREAM).apply(request)
+    response = await client.send(request)  # fires when the headers are there
+    try:
+        async for chunk in response.body_producer().achunks():
+            print(chunk)
+    finally:
+        await response.aclose()
+
+
+ensureDeferred(tail())
+```
+
+A consumer that is slower than the server does not make the body pile
+up in memory: when more than
+{py:attr}`~action0.client.backends.twisted.TwistedBackend.stream_buffer`
+bytes (256 KiB) wait to be read, the connection is paused, and resumed
+when the consumer has caught up. `asave_body()` is not available under
+Twisted — its worker threads are asyncio's or trio's; to get a download
+into a file there, ask for a spool (below), which writes in the
+reactor's thread pool.
 
 ```python
 from action0.client import BodyMode
@@ -360,11 +397,12 @@ for chunk in response.body_producer().chunks():
   away before it sends again: the connection of a streamed body is
   released and the temporary file of a spooled one removed right then,
   not whenever the garbage collector gets to it.
-- {py:class}`~action0.client.backends.twisted.TwistedBackend` preloads
-  and spools, but has no streamed mode: a request asking for
-  `BodyMode.STREAM` fails with a `ValueError` before anything is sent.
-  Streaming on Twisted is planned, see
-  [TODO.md](https://github.com/LaughInJar/action0-client/blob/main/TODO.md).
+- On {py:class}`~action0.client.backends.twisted.TwistedBackend`, close
+  a streamed response you do not read to its end with
+  `await response.aclose()`: that drops the connection. (A response
+  that is simply dropped loses its connection too, when Python frees
+  it.) A body that was read completely leaves its connection for the
+  next request.
 - {py:class}`~action0.client.backends.futures.ThreadPoolBackend` passes
   requests on to the backend it wraps, so the modes work there
   unchanged.

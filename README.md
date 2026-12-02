@@ -192,6 +192,8 @@ bytes (the default), a stream that gives you status and headers before
 the body, or a spool — the body is written to a temporary file while it
 arrives (in memory up to a threshold) and offers a seekable file object
 afterwards. Async backends never block the event loop on those writes.
+All three modes work on every backend; on Twisted a streamed body is
+read with `async for` in a coroutine.
 
 ```python
 from action0.client import BodyMode, RequestOptions
