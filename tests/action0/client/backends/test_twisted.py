@@ -22,6 +22,7 @@ from twisted.web.iweb import UNKNOWN_LENGTH
 
 from action0.client import BodyMode
 from action0.client import RequestOptions
+from action0.client import Timeout
 from action0.client import TimeoutError
 from action0.client import TransportError
 from action0.client.backends import _body
@@ -95,7 +96,7 @@ class SendTestCase(unittest.TestCase):
     with a fake agent (no reactor)
     """
 
-    def backend(self, result: Any, timeout: "float | None" = None) -> "TwistedBackend":
+    def backend(self, result: Any, timeout: "float | Timeout | None" = None) -> TwistedBackend:
         """
         A backend over a fake agent.
 
@@ -207,6 +208,105 @@ class SendTestCase(unittest.TestCase):
 
         with self.assertRaises(TimeoutError):
             deferred_result(deferred)
+
+    def test_a_number_is_a_total_here(self) -> None:
+        """
+        Test the one backend where a plain number is not connect and
+        read: it is the total, as is the default of 30 seconds.
+        """
+        backend = self.backend(Deferred(), timeout=5)
+        self.assertEqual(backend._timeout, Timeout(total=5))
+        default = TwistedBackend(agent=FakeAgent(Deferred()), reactor=Clock())
+        self.assertEqual(default._timeout, Timeout(total=30))
+        self.assertEqual(twisted_backend.DEFAULT_TIMEOUT, Timeout(total=30))
+
+    def test_a_request_sets_its_own_total(self) -> None:
+        """
+        Test the request's own timeout: its total replaces the
+        backend's, shorter and longer — and ``math.inf`` lifts it.
+        """
+        import math
+
+        class Hanging:
+            """An agent that never answers — each request its own Deferred."""
+
+            def request(self, *args: Any, **kwargs: Any) -> "Deferred[Any]":
+                return Deferred()
+
+        self.clock = Clock()
+        backend = TwistedBackend(agent=Hanging(), reactor=self.clock, timeout=5)
+        hasty = RequestOptions(timeout=Timeout(total=1)).apply(Request("https://slow.example/"))
+        patient = RequestOptions(timeout=Timeout(total=60)).apply(Request("https://slow.example/"))
+        endless = RequestOptions(timeout=Timeout(total=math.inf)).apply(
+            Request("https://slow.example/")
+        )
+        plain = Request("https://slow.example/")
+        sent = [backend.send(request) for request in (hasty, plain, patient, endless)]
+
+        self.clock.advance(2)
+        self.assertEqual([deferred.called for deferred in sent], [True, False, False, False])
+        with self.assertRaises(TimeoutError):
+            deferred_result(sent[0])
+        self.clock.advance(4)
+        self.assertEqual([deferred.called for deferred in sent], [True, True, False, False])
+        self.clock.advance(60)
+        self.assertEqual([deferred.called for deferred in sent], [True, True, True, False])
+
+    def test_a_read_timeout_is_refused(self) -> None:
+        """
+        Test that the part this backend cannot enforce is refused, not
+        ignored: for the backend when it is created, for a request
+        before anything is sent — while ``math.inf`` (no limit) is fine.
+        """
+        import math
+
+        with self.assertRaisesRegex(ValueError, "cannot enforce a read timeout"):
+            self.backend(Deferred(), timeout=Timeout(read=5))
+
+        backend = self.backend(Deferred(), timeout=5)
+        request = RequestOptions(timeout=Timeout(read=5)).apply(Request("https://x.example/"))
+        with self.assertRaisesRegex(ValueError, "cannot enforce a read timeout"):
+            deferred_result(backend.send(request))
+        self.assertEqual(self.agent.calls, [])
+
+        unlimited = RequestOptions(timeout=Timeout(read=math.inf)).apply(
+            Request("https://x.example/")
+        )
+        backend.send(unlimited)
+        self.assertEqual(len(self.agent.calls), 1)
+
+    def test_the_connect_timeout_belongs_to_the_agent(self) -> None:
+        """
+        Test the connect part: it is given to the agent the backend
+        creates, refused together with an agent that was passed in, and
+        cannot be changed per request.
+        """
+        from twisted.internet import reactor
+
+        created = TwistedBackend(
+            reactor=reactor, timeout=Timeout(connect=3, total=30), follow_redirects=False
+        )
+        # Any: the agent's attributes are not for the type checker
+        agent: Any = created._agent
+        self.assertEqual(agent._endpointFactory._connectTimeout, 3)
+        default: Any = TwistedBackend(reactor=reactor, follow_redirects=False)._agent
+        self.assertIsNone(default._endpointFactory._connectTimeout)
+
+        with self.assertRaisesRegex(ValueError, "an agent that was passed in"):
+            self.backend(Deferred(), timeout=Timeout(connect=3))
+
+        backend = self.backend(Deferred(), timeout=5)
+        request = RequestOptions(timeout=Timeout(connect=1)).apply(Request("https://x.example/"))
+        with self.assertRaisesRegex(ValueError, "cannot change the connect timeout per request"):
+            deferred_result(backend.send(request))
+
+    def test_runner_waits_on_the_backends_reactor(self) -> None:
+        """
+        Test that portable code run on this backend sleeps on the
+        reactor the backend was given, not on the global one.
+        """
+        backend = self.backend(Deferred())
+        self.assertIs(backend.runner.reactor, self.clock)
 
     def test_agent_construction_honors_follow_redirects(self) -> None:
         """

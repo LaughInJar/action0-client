@@ -9,6 +9,7 @@ from typing import Iterable
 from typing import Iterator
 
 import requests
+import urllib3
 
 from action0.req import Request
 from action0.req import Response
@@ -19,16 +20,65 @@ from ..errors import TimeoutError
 from ..errors import TransportError
 from ..hooks import Hook
 from ..options import BodyMode
+from ..options import Timeout
 from ._body import CHUNK_SIZE
 from ._body import body_mode
 from ._body import deliver
 from ._headers import clean_headers
+from ._timeouts import DEFAULT_TIMEOUT as _DEFAULT_TIMEOUT
+from ._timeouts import UNSET
+from ._timeouts import Deadline
+from ._timeouts import Unset
+from ._timeouts import backend_timeout
+from ._timeouts import timeout_for
 
-DEFAULT_TIMEOUT = 30.0
-"""The default total number of seconds to wait for connect + read."""
+DEFAULT_TIMEOUT = _DEFAULT_TIMEOUT
+"""The timeout of a backend that is not given one: 30 seconds to connect,
+and no silence of the server longer than 30 seconds."""
 
 # requests reports the HTTP version of the response as a urllib3 int
 _HTTP_VERSIONS = {9: "HTTP/0.9", 10: "HTTP/1.0", 11: "HTTP/1.1", 20: "HTTP/2"}
+
+
+def _read_timed_out(error: Exception) -> bool:
+    """
+    Whether an error is a read timeout in disguise. While a body is
+    read, the server falling silent is reported by urllib3 as a
+    ``ReadTimeoutError`` — which requests wraps into a
+    ``ConnectionError``, not into one of its timeout errors.
+
+    :param error: the exception raised while sending or reading
+    :return: whether it is a read timeout
+    """
+    if isinstance(error, urllib3.exceptions.ReadTimeoutError):
+        return True
+    return (
+        isinstance(error, requests.ConnectionError)
+        and bool(error.args)
+        and isinstance(error.args[0], urllib3.exceptions.ReadTimeoutError)
+    )
+
+
+def _arriving(answer: requests.Response) -> Iterator[bytes]:
+    """
+    The body of an open response in the pieces it arrives in — for a
+    request with a total timeout, whose clock is looked at after every
+    piece. requests' own ``iter_content`` hands a piece over only when
+    it is full: a body that comes in slowly would be noticed as overdue
+    64 KiB later, or never.
+
+    :param answer: the open response (sent with ``stream=True``)
+    :return: the chunk iterator, decoded like ``iter_content``
+    """
+    raw = answer.raw
+    read1 = getattr(raw, "read1", None)
+    if read1 is None or not isinstance(raw, urllib3.BaseHTTPResponse):
+        # urllib3 before 2.0, or the raw object of a transport adapter of
+        # someone's own: the full pieces will have to do
+        yield from answer.iter_content(CHUNK_SIZE)
+        return
+    while chunk := read1(CHUNK_SIZE, decode_content=True):
+        yield chunk
 
 
 class RequestsBackend(BaseSyncBackend):
@@ -70,7 +120,7 @@ class RequestsBackend(BaseSyncBackend):
         self,
         session: "requests.Session | None" = None,
         *,
-        timeout: "float | tuple[float, float] | None" = DEFAULT_TIMEOUT,
+        timeout: "float | tuple[float, float] | Timeout | None | Unset" = UNSET,
         follow_redirects: bool = True,
         stream: bool = False,
         hooks: Iterable[Hook] = (),
@@ -80,9 +130,18 @@ class RequestsBackend(BaseSyncBackend):
                         proxies, certificates etc. there; ``None`` creates
                         (and owns) a fresh one, closed again by
                         :py:meth:`close`
-        :param timeout: the seconds to wait, either one number for connect
-                        and read together or a (connect, read) tuple;
-                        ``None`` waits forever
+        :param timeout: how long a request may take — a
+                        :py:class:`~action0.client.options.Timeout`; a
+                        number of seconds, which limits the connect and
+                        every silence of the server (a ``(connect,
+                        read)`` tuple gives the two separately); or
+                        ``None`` for no limit. The default is 30
+                        seconds for connect and read. A request's own
+                        :py:attr:`~action0.client.options.RequestOptions.timeout`
+                        is laid over it. A ``total`` is kept by capping
+                        the waits and checking the clock between the
+                        pieces of the body (requests has no total of its
+                        own), so it can be overrun by one read wait
         :param follow_redirects: whether 3xx responses are followed
                                  (transparently, like a browser)
         :param stream: whether response bodies are streamed by default
@@ -95,7 +154,12 @@ class RequestsBackend(BaseSyncBackend):
         super().__init__(hooks)
         self._session = session if session is not None else requests.Session()
         self._owns_session = session is None
-        self._timeout = timeout
+        if isinstance(timeout, tuple):
+            connect, read = timeout
+            timeout = Timeout(connect=connect, read=read)
+        # a requests session has no timeout of its own: the default
+        # applies to a session that was passed in as well
+        self._timeout = backend_timeout(timeout, own_client=True)
         self._follow_redirects = follow_redirects
         self._stream = stream
 
@@ -116,22 +180,48 @@ class RequestsBackend(BaseSyncBackend):
             )
         )
         mode = body_mode(request, self._stream)
+        timeout = timeout_for(request, self._timeout)
+        deadline = Deadline(timeout.total, request)
+        # With a total to keep, also a preloaded body is read here, chunk
+        # by chunk with an eye on the clock: requests' own "read it all"
+        # only returns when the last byte is there.
+        chunked = mode is not BodyMode.PRELOAD or deadline.active
         # What Session.request() does between preparing and sending, and
         # Session.send() alone does not: take the proxies and the CA
         # bundle (REQUESTS_CA_BUNDLE / CURL_CA_BUNDLE) from the
         # environment and merge them with the session's own settings.
         settings = self._session.merge_environment_settings(
-            prepared.url or request.url.as_str(), {}, mode is not BodyMode.PRELOAD, None, None
+            prepared.url or request.url.as_str(), {}, chunked, None, None
         )
         answer = self._session.send(
             prepared,
-            timeout=self._timeout,
+            timeout=(deadline.cap(timeout.connect), deadline.cap(timeout.read)),
             allow_redirects=self._follow_redirects,
             **settings,
         )
+        if deadline.active:
+            try:
+                deadline.check()  # connect and the wait for the headers, together
+            except BaseException:
+                answer.close()
+                raise
         body: BodyTypes
         if mode is BodyMode.PRELOAD:
-            body = answer.content
+            if deadline.active:
+                body = deadline.preload(_arriving(answer), answer.close)
+            else:
+                body = answer.content
+        elif mode is BodyMode.SPOOL:
+            # the body is read inside send(): the total covers it
+            body = deliver(
+                request,
+                mode,
+                deadline.watch(_arriving(answer))
+                if deadline.active
+                else answer.iter_content(CHUNK_SIZE),
+                answer.close,
+                self.translate_error,
+            )
         else:
             # requests' close is safe in every state: a fully read body
             # was already released to the pool, a partial one is dropped
@@ -162,9 +252,11 @@ class RequestsBackend(BaseSyncBackend):
         :param request: the request that was being sent
         :return: the normalized exception (unknown types pass through)
         """
-        if isinstance(error, requests.Timeout):
+        if isinstance(error, requests.Timeout) or _read_timed_out(error):
             return TimeoutError(str(error), request=request)
-        if isinstance(error, requests.RequestException):
+        # urllib3's own errors arrive bare when the body is read from
+        # the raw response (see _arriving)
+        if isinstance(error, (requests.RequestException, urllib3.exceptions.HTTPError)):
             return TransportError(str(error), request=request)
         return error
 

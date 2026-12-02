@@ -62,6 +62,107 @@ class BodyMode(Enum):
 
 
 @dataclass(frozen=True, kw_only=True)
+class Timeout:
+    """
+    How long a request may take, in seconds — in three parts that mean
+    the same on every backend:
+
+    - :py:attr:`connect`: establishing the connection;
+    - :py:attr:`read`: the longest *silence* of the server — before the
+      response starts, and between any two pieces of it;
+    - :py:attr:`total`: the whole of ``send()``, from its start until it
+      returns.
+
+    A part that is ``None`` is **not decided here**: the next level
+    decides it. The levels, from specific to general: the request
+    (:py:attr:`RequestOptions.timeout`, which an operation class sets
+    for all its requests), then the backend (its ``timeout`` argument).
+    A part nobody decides is not limited. To lift a limit that a more
+    general level sets, say so with ``math.inf``.
+
+    Example — the backend's default, with one part changed for a
+    request::
+
+        >>> default = Timeout(connect=3, read=4.5)
+        >>> Timeout(read=30).over(default)
+        Timeout(connect=3, read=30)
+
+    A streamed response body (:py:attr:`BodyMode.STREAM`) is read after
+    ``send()`` has returned, at the pace of whoever reads it: it is
+    limited by :py:attr:`read` — the server may not fall silent for
+    longer — but not by :py:attr:`total`, which ended when ``send()``
+    returned with the headers.
+
+    A timeout applies to one attempt: a retrying backend gives each
+    attempt the full time again.
+    """
+
+    connect: "float | None" = None
+    """The seconds until the connection stands (TCP and, for HTTPS, the
+    TLS handshake)."""
+
+    read: "float | None" = None
+    """The longest time to wait for the server to send something: for
+    the start of the response after the request went out, and for every
+    further piece of the body — also of a streamed body, which is read
+    after ``send()`` returned. A response that keeps arriving, however
+    slowly, is not cut off by this."""
+
+    total: "float | None" = None
+    """The seconds ``send()`` may take from start to return: connecting,
+    sending, and receiving the response — with its whole body, unless
+    the body is streamed (then ``send()`` returns when the headers are
+    there)."""
+
+    def __post_init__(self) -> None:
+        """
+        :raises ValueError: if a part is not a positive number
+        :raises TypeError: if a part is not a number at all
+        """
+        for field in dataclasses.fields(self):
+            value = getattr(self, field.name)
+            if value is None:
+                continue
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                raise TypeError(
+                    f"the {field.name} timeout must be a number of seconds or None,"
+                    f" got {type(value).__name__}"
+                )
+            if not value > 0:  # also refuses NaN
+                raise ValueError(
+                    f"the {field.name} timeout must be greater than 0, got {value!r}"
+                    " (use math.inf for no limit, None to leave it undecided)"
+                )
+
+    def over(self, default: "Timeout") -> "Timeout":
+        """
+        These parts, completed by another timeout's where this one
+        decides nothing — how a more specific level is laid over a more
+        general one.
+
+        :param default: the timeout of the more general level
+        :return: the combined timeout
+        """
+        return Timeout(
+            connect=self.connect if self.connect is not None else default.connect,
+            read=self.read if self.read is not None else default.read,
+            total=self.total if self.total is not None else default.total,
+        )
+
+    def __repr__(self) -> str:
+        """
+        :return: the parts that are decided, e.g.
+                 ``Timeout(connect=3, read=4.5)``
+        """
+        decided = ", ".join(
+            f"{field.name}={getattr(self, field.name)!r}"
+            for field in dataclasses.fields(self)
+            if getattr(self, field.name) is not None
+        )
+        return f"{self.__class__.__name__}({decided})"
+
+
+@dataclass(frozen=True, kw_only=True)
 class RequestOptions:
     """
     The options of one request. Every field defaults to ``None``, meaning
@@ -127,6 +228,13 @@ class RequestOptions:
     refuses a request with an ``Authorization`` header on top). ``None``
     and ``True`` authenticate it."""
 
+    timeout: "Timeout | None" = None
+    """How long this request may take, see :py:class:`Timeout`. Laid
+    over the backend's timeout part by part: ``Timeout(read=1800)``
+    changes how long the server may be silent and leaves the connect
+    timeout as the backend has it. ``None`` uses the backend's timeout
+    as it is."""
+
     def __post_init__(self) -> None:
         """
         :raises ValueError: if ``spool_max_memory`` is negative
@@ -139,7 +247,8 @@ class RequestOptions:
         Set these options on a request. Options already on the request
         are merged field by field: what is set here (not ``None``) wins,
         everything else is kept — so options applied later refine those
-        applied earlier.
+        applied earlier. (A :py:attr:`timeout` is merged part by part in
+        the same way.)
 
         Example::
 
@@ -160,6 +269,10 @@ class RequestOptions:
                 for field in dataclasses.fields(self)
                 if (value := getattr(self, field.name)) is not None
             }
+            if self.timeout is not None and current.timeout is not None:
+                # a timeout is itself made of parts that may be undecided:
+                # the parts set here win, the others are kept
+                decided["timeout"] = self.timeout.over(current.timeout)
             request.meta[_META_KEY] = dataclasses.replace(current, **decided)
         else:
             request.meta[_META_KEY] = self

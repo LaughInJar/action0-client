@@ -16,6 +16,7 @@ hooks
 wrappers
 errors
 retries
+timeouts
 caching
 auth
 operations

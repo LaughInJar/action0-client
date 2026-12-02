@@ -22,13 +22,21 @@ from ..errors import TimeoutError
 from ..errors import TransportError
 from ..hooks import Hook
 from ..options import BodyMode
+from ..options import Timeout
 from ._body import CHUNK_SIZE
 from ._body import body_mode
 from ._body import deliver
 from ._headers import clean_headers
+from ._timeouts import DEFAULT_TIMEOUT as _DEFAULT_TIMEOUT
+from ._timeouts import UNSET
+from ._timeouts import Deadline
+from ._timeouts import Unset
+from ._timeouts import backend_timeout
+from ._timeouts import timeout_for
 
-DEFAULT_TIMEOUT = 30.0
-"""The default total number of seconds to wait for connect + read."""
+DEFAULT_TIMEOUT = _DEFAULT_TIMEOUT
+"""The timeout of a backend that is not given one: 30 seconds to connect,
+and no silence of the server longer than 30 seconds."""
 
 # urllib3 reports the HTTP version of the response as an int
 _HTTP_VERSIONS = {9: "HTTP/0.9", 10: "HTTP/1.0", 11: "HTTP/1.1", 20: "HTTP/2"}
@@ -70,7 +78,7 @@ class Urllib3Backend(BaseSyncBackend):
         self,
         pool: "urllib3.PoolManager | None" = None,
         *,
-        timeout: "float | None" = DEFAULT_TIMEOUT,
+        timeout: "float | Timeout | None | Unset" = UNSET,
         follow_redirects: bool = True,
         retries: "urllib3.Retry | bool | int | None" = None,
         stream: bool = False,
@@ -81,8 +89,20 @@ class Urllib3Backend(BaseSyncBackend):
                      connection limits, TLS, proxies etc. there; ``None``
                      creates (and owns) a default one, emptied again by
                      :py:meth:`close`
-        :param timeout: the total seconds to wait for connect + read;
-                        ``None`` waits forever
+        :param timeout: how long a request may take — a
+                        :py:class:`~action0.client.options.Timeout`; a
+                        number of seconds, which limits the connect and
+                        every silence of the server; or ``None`` for no
+                        limit. The default is 30 seconds for connect and
+                        read. It is passed with every request, so it
+                        takes the place of a timeout configured on a
+                        pool that was passed in. A request's own
+                        :py:attr:`~action0.client.options.RequestOptions.timeout`
+                        is laid over it. A ``total`` is kept by capping
+                        the waits and checking the clock between the
+                        pieces of the body — urllib3's own "total" is a
+                        budget for the single waits, not a deadline — so
+                        it can be overrun by one read wait
         :param follow_redirects: whether 3xx responses are followed
         :param retries: urllib3's retry policy, passed through per request
                         (a :py:class:`urllib3.util.Retry`, a count, or
@@ -98,7 +118,7 @@ class Urllib3Backend(BaseSyncBackend):
         super().__init__(hooks)
         self._pool = pool if pool is not None else urllib3.PoolManager()
         self._owns_pool = pool is None
-        self._timeout = timeout
+        self._timeout = backend_timeout(timeout, own_client=True)
         self._follow_redirects = follow_redirects
         self._retries = retries
         self._stream = stream
@@ -111,22 +131,41 @@ class Urllib3Backend(BaseSyncBackend):
         :return: the response
         """
         mode = body_mode(request, self._stream)
+        timeout = timeout_for(request, self._timeout)
+        deadline = Deadline(timeout.total, request)
+        # with a total to keep, also a preloaded body is read here, chunk
+        # by chunk with an eye on the clock
+        preloaded_by_urllib3 = mode is BodyMode.PRELOAD and not deadline.active
         arguments: dict[str, Any] = {
             "body": _request_data(request),
             "headers": _merged_headers(request),
-            "timeout": urllib3.Timeout(total=self._timeout),
+            "timeout": urllib3.Timeout(
+                connect=deadline.cap(timeout.connect), read=deadline.cap(timeout.read)
+            ),
             "redirect": self._follow_redirects,
-            "preload_content": mode is BodyMode.PRELOAD,
+            "preload_content": preloaded_by_urllib3,
         }
         if self._retries is not None:
             arguments["retries"] = self._retries
         answer = self._pool.urlopen(request.method, request.url.as_str(), **arguments)
         body: BodyTypes
-        if mode is BodyMode.PRELOAD:
+        if preloaded_by_urllib3:
             body = answer.data
         else:
-            chunks, close = _open_stream(answer)
-            body = deliver(request, mode, chunks, close, self.translate_error)
+            chunks, close = _open_stream(answer, arriving=deadline.active)
+            if deadline.active:
+                try:
+                    deadline.check()  # connect and the wait for the headers, together
+                except BaseException:
+                    close()
+                    raise
+            if mode is BodyMode.PRELOAD:
+                body = deadline.preload(chunks, close)
+            elif mode is BodyMode.SPOOL:
+                # the body is read inside send(): the total covers it
+                body = deliver(request, mode, deadline.watch(chunks), close, self.translate_error)
+            else:
+                body = deliver(request, mode, chunks, close, self.translate_error)
         return Response(
             answer.status,
             # urllib3's HTTPHeaderDict keeps multiple lines per field —
@@ -197,7 +236,7 @@ class Urllib3Backend(BaseSyncBackend):
 
 
 def _open_stream(
-    answer: urllib3.BaseHTTPResponse,
+    answer: urllib3.BaseHTTPResponse, *, arriving: bool = False
 ) -> "tuple[Iterator[bytes], Callable[[], None]]":
     """
     The body of an open response as a chunk iterator, with the matching
@@ -206,13 +245,22 @@ def _open_stream(
     never be reused).
 
     :param answer: the urllib3 response (with ``preload_content=False``)
+    :param arriving: hand the body over in the pieces it arrives in
+                     instead of full chunks — for a request with a total
+                     timeout, whose clock is looked at after every
+                     piece: a full chunk of a slowly arriving body would
+                     come 64 KiB late, or never
     :return: the chunk iterator and the function releasing the connection
     """
     completed = False
 
     def chunks() -> Iterator[bytes]:
         nonlocal completed
-        yield from answer.stream(CHUNK_SIZE)
+        if arriving:
+            while chunk := answer.read1(CHUNK_SIZE, decode_content=True):
+                yield chunk
+        else:
+            yield from answer.stream(CHUNK_SIZE)
         completed = True
 
     def close() -> None:

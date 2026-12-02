@@ -215,6 +215,30 @@ Streamed bodies are saved with `response.save_body(path, append=True)`,
 which makes HTTP Range-resumable downloads a short loop — see the
 [guide](https://laughinjar.github.io/action0-client/usage/streaming.html).
 
+### Timeouts
+
+A timeout has three parts that mean the same on every backend —
+`connect`, `read` (the longest silence of the server) and `total` — and
+is set where it belongs: on the backend as the default, on an operation
+for all its requests, or on a single request. The more specific one
+wins part by part:
+
+```python
+from action0.client import RequestOptions, Timeout
+
+backend = AiohttpBackend(timeout=Timeout(connect=3, read=4.5))
+
+
+class StartImport(JsonOperation[Job]):
+    method = "POST"
+    path = "/imports"
+    request_options = RequestOptions(timeout=Timeout(read=30))  # connect stays 3
+```
+
+A streamed download is limited by `read` only, so one backend serves
+quick calls, slow jobs and long downloads. See the
+[guide](https://laughinjar.github.io/action0-client/usage/timeouts.html).
+
 ### Authentication
 
 A fixed API key is a default header of the client. Everything else —

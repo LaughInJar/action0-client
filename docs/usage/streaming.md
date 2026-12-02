@@ -340,13 +340,11 @@ for chunk in response.body_producer().chunks():
   (they join the chunks — once; a second read finds the producer
   drained). An async streamed body can only be read via `achunks()`. A
   spooled body can be read any number of times, in both ways.
-- How timeouts guard a stream follows the underlying library: requests,
-  httpx and urllib apply the timeout to each socket read, so it stays in
-  force between chunks; on
-  {py:class}`~action0.client.backends.aiohttp.AiohttpBackend` the
-  `timeout=` budget is aiohttp's *total* and spans the body consumption
-  too — for long-lived streams pass a session with a tailored
-  `ClientTimeout` (e.g. `sock_read` instead of `total`).
+- A stream is guarded by the `read` part of the {doc}`timeout
+  <timeouts>` — the longest silence of the server — on every backend,
+  for as long as the body is read. The `total` part ends when `send()`
+  returns with the headers: it does not cut off a download that is
+  going well, however long it takes.
 - {doc}`Error translation <errors>` covers the body: an error while a
   streamed body is read (a dropped connection, a read timeout) is raised
   by the producer as a {py:class}`~action0.client.errors.TransportError`
