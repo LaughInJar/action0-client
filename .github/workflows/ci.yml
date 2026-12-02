@@ -64,6 +64,10 @@ jobs:
       - name: pokeapi example demo
         run: uv run python examples/pokeapi.py
 
+      # checks the example signer against published test vectors
+      - name: sigv4 example
+        run: uv run python examples/sigv4.py
+
   docs:
     name: docs build
     runs-on: ubuntu-latest

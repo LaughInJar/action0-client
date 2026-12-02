@@ -6,6 +6,42 @@ numbers follow [Semantic Versioning](https://semver.org/).
 
 ## Unreleased
 
+### Added
+
+- Authentication as backend wrappers: `AuthSyncBackend`,
+  `AuthAsyncBackend` and `AuthDeferredBackend` authenticate every
+  attempt of a request — inside a retrying backend, each retry is signed
+  anew. What authenticates is written once, without I/O, and serves all
+  execution models:
+  - `Signer`: authentication computed from the request alone, such as a
+    signature over its parts.
+  - `TokenAuth`: a token that another request obtains. The wrapper sends
+    the token request through the wrapped backend, makes concurrent
+    senders share one token request (and its failure, if it fails),
+    renews the token before it expires and drops it when a response
+    rejects it. When a token is renewed (`renew_before`), which
+    responses reject it (`rejected_statuses`, 401 by default) and
+    whether the request is then sent again (`resend_rejected`, once by
+    default) are settings, and each is a method to override.
+  - `OAuth2ClientCredentials`: the OAuth 2.0 client credentials grant.
+  - `JWTSigner` and `jwt_encode`: a freshly signed JSON Web Token per
+    attempt. HS256, HS384 and HS512 are built in; a `sign=` function
+    plugs in any other algorithm without a new dependency.
+  - `TokenError` (an `APIError`) for a token endpoint that answers
+    without a usable token.
+- `RequestOptions(auth=False)` sends a request through an auth backend
+  without authenticating it: for public endpoints and for URLs that
+  carry their own authorization.
+- `examples/sigv4.py`: AWS Signature Version 4 as a `Signer`, checked
+  against published test vectors.
+
+### Changed
+
+- The documented stacking order of wrappers gains its innermost layer:
+  cache → retry → throttle → auth → backend.
+- The documentation no longer recommends `APIClient.prepare()` for
+  signing: it runs once per send, before any retry.
+
 ### Fixed
 
 - A send no longer leaves reference cycles behind. Until now every

@@ -26,10 +26,15 @@ from twisted.internet.defer import Deferred
 
 from action0.client import APIClient
 from action0.client import AsyncBackendWrapper
+from action0.client import AuthAsyncBackend
+from action0.client import AuthDeferredBackend
+from action0.client import AuthSyncBackend
 from action0.client import Backend
 from action0.client import Client
 from action0.client import DeferredBackendWrapper
 from action0.client import JsonOperation
+from action0.client import JWTSigner
+from action0.client import OAuth2ClientCredentials
 from action0.client import Operation
 from action0.client import SyncBackendWrapper
 from action0.client import path_param
@@ -164,6 +169,28 @@ def check_retrying_wrappers_preserve_types(request: Request) -> None:
         RetryingDeferredBackend(DeferredStubBackend()), "https://api.example.com"
     )
     assert_type(deferred_client.send(GetItem(item_id=1)), Deferred[Item])
+
+
+def check_auth_wrappers_preserve_types(request: Request) -> None:
+    """The auth wrappers keep their inner backend's execution model."""
+    auth = OAuth2ClientCredentials("https://auth.example.com/token", "id", "secret")
+    assert_type(Client(AuthSyncBackend(StubBackend(), auth)).send(request), Response)
+    sync_client = APIClient(AuthSyncBackend(RequestsBackend(), auth), "https://api.example.com")
+    assert_type(sync_client.send(GetItem(item_id=1)), Item)
+    async_client = APIClient(
+        AuthAsyncBackend(AsyncStubBackend(), JWTSigner("key")), "https://api.example.com"
+    )
+    assert_type(async_client.send(GetItem(item_id=1)), Awaitable[Item])
+    deferred_client = APIClient(
+        AuthDeferredBackend(DeferredStubBackend(), auth), "https://api.example.com"
+    )
+    assert_type(deferred_client.send(GetItem(item_id=1)), Deferred[Item])
+    # inside a retrying wrapper, as documented
+    stacked = APIClient(
+        RetryingAsyncBackend(AuthAsyncBackend(AsyncStubBackend(), auth)),
+        "https://api.example.com",
+    )
+    assert_type(stacked.send(GetItem(item_id=1)), Awaitable[Item])
 
 
 def check_caching_wrappers_preserve_types(request: Request) -> None:

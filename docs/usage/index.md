@@ -17,6 +17,7 @@ wrappers
 errors
 retries
 caching
+auth
 operations
 testing
 custom-backends

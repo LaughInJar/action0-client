@@ -119,6 +119,14 @@ class RequestOptions:
     the cache; ``None`` uses the policy's
     :py:attr:`~action0.client.caching.CachePolicy.ttl`."""
 
+    auth: "bool | None" = None
+    """Whether an auth backend authenticates this request. ``False``
+    sends it as it is — no token is obtained and nothing is signed: for
+    a public endpoint of an otherwise authenticated API, and for a URL
+    that carries its own authorization (a pre-signed download link
+    refuses a request with an ``Authorization`` header on top). ``None``
+    and ``True`` authenticate it."""
+
     def __post_init__(self) -> None:
         """
         :raises ValueError: if ``spool_max_memory`` is negative
