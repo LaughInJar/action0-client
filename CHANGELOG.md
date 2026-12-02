@@ -37,6 +37,14 @@ numbers follow [Semantic Versioning](https://semver.org/).
   `ValueError` until now. The mock router and `DeferredStubBackend`
   hand a streamed body to Twisted code the same way now, as an
   `AsyncIterableBody` (it was an `IterableBody`).
+- `multipart_field()`: operation fields sent as the parts of a
+  `multipart/form-data` body — forms with files, uploads. A text value
+  is serialized like a query parameter; `bytes` and body producers are
+  sent as they are; a `Part` (from action0-req) carries a filename, a
+  content type or headers of its own, and `Part.file(path)` streams a
+  file from disk; a list sends one part per element. The request gets
+  the `Content-Type` with the body's boundary. A request with such a
+  body is retried only if every part can be read again.
 - Authentication as backend wrappers: `AuthSyncBackend`,
   `AuthAsyncBackend` and `AuthDeferredBackend` authenticate every
   attempt of a request — inside a retrying backend, each retry is signed

@@ -53,9 +53,12 @@ from typing import cast
 from typing import dataclass_transform
 from urllib.parse import quote
 
+from action0.req import BodyProducer
 from action0.req import Header
 from action0.req import Headers
 from action0.req import Method
+from action0.req import MultipartBody
+from action0.req import Part
 from action0.req import Request
 from action0.req import Response
 from action0.req.body import BodyTypes
@@ -432,14 +435,16 @@ class Operation(Generic[R_co], ABC):
         json_fields = [n for n, s in specs.items() if s.location is Location.JSON_FIELD]
         json_bodies = [n for n, s in specs.items() if s.location is Location.JSON_BODY]
         form_fields = [n for n, s in specs.items() if s.location is Location.FORM_FIELD]
+        multipart_fields = [n for n, s in specs.items() if s.location is Location.MULTIPART_FIELD]
         raw_bodies = [n for n, s in specs.items() if s.location is Location.BODY]
-        used = [kind for kind in (json_fields, json_bodies, form_fields, raw_bodies) if kind]
+        kinds = (json_fields, json_bodies, form_fields, multipart_fields, raw_bodies)
+        used = [kind for kind in kinds if kind]
         if len(json_bodies) > 1 or len(raw_bodies) > 1 or len(used) > 1:
             conflicting = sorted(name for kind in used for name in kind)
             raise TypeError(
                 f"{cls.__name__}: the fields {conflicting} declare more than one request"
-                " body — use several json_field()s (or form_field()s), or a single"
-                " json_body(), or a single body()"
+                " body — use several json_field()s (or form_field()s, or"
+                " multipart_field()s), or a single json_body(), or a single body()"
             )
 
     @classmethod
@@ -495,6 +500,8 @@ class Operation(Generic[R_co], ABC):
         # made when the first form field turns up: most operations have none
         form_params: "Params | None" = None
         has_form_fields = False
+        multipart_items: "list[tuple[str, Any]]" = []
+        has_multipart_fields = False
         raw_body: "BodyTypes | None" = None
 
         for field in _dataclass_fields(self):
@@ -503,6 +510,8 @@ class Operation(Generic[R_co], ABC):
                 has_json_fields = True
             elif spec.location is Location.FORM_FIELD:
                 has_form_fields = True
+            elif spec.location is Location.MULTIPART_FIELD:
+                has_multipart_fields = True
 
             value = getattr(self, field.name)
             if value is not None and spec.serialize is not None:
@@ -530,6 +539,8 @@ class Operation(Generic[R_co], ABC):
                 if form_params is None:
                     form_params = Params()
                 form_params.add(name, self.serialize_value(value))
+            elif spec.location is Location.MULTIPART_FIELD:
+                multipart_items.append((name, self._multipart_value(value)))
             else:  # Location.BODY
                 raw_body = cast("BodyTypes", value)
 
@@ -544,6 +555,14 @@ class Operation(Generic[R_co], ABC):
             request_body = form_params.as_str() if form_params is not None else ""
             if Header.CONTENT_TYPE not in headers:
                 headers.add(Header.CONTENT_TYPE, "application/x-www-form-urlencoded")
+
+        elif has_multipart_fields and raw_body is None:
+            # without items — every field None — the form is empty
+            multipart = MultipartBody(multipart_items)
+            request_body = multipart
+            if Header.CONTENT_TYPE not in headers:
+                # the type with the boundary this very body uses
+                headers.add(Header.CONTENT_TYPE, multipart.content_type)
 
         if self.accept is not None and Header.ACCEPT not in headers:
             headers.add(Header.ACCEPT, self.accept)
@@ -573,6 +592,28 @@ class Operation(Generic[R_co], ABC):
         if self.request_options is not None:
             self.request_options.apply(request)
         return request
+
+    def _multipart_value(self, value: Any) -> Any:
+        """
+        Serialize a field value for a part of a multipart body: what is
+        content already — bytes, a producer, a
+        :py:class:`~action0.req.multipart.Part` — goes in as it is,
+        everything else becomes text like a query parameter does (an
+        enum its ``value``, a date its ISO form). A list, tuple or set
+        gives one part per element.
+
+        :param value: the field value (never ``None``)
+        :return: what the multipart body takes for the field
+        :raises ValueError: if the value (or an element) is neither
+                            content nor a scalar
+        """
+        if isinstance(value, (list, tuple, set, frozenset)):
+            return [self._multipart_value(element) for element in value]
+        if isinstance(value, (Part, bytes)) or (
+            not isinstance(value, str) and isinstance(value, BodyProducer)
+        ):
+            return value
+        return self._scalar(value)
 
     def serialize_value(self, value: Any) -> "ParamValue | list[ParamValue]":
         """

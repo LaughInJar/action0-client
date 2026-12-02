@@ -37,6 +37,7 @@ from typing import TypeVar
 from typing import cast
 
 from action0.req import Header
+from action0.req import MultipartBody
 from action0.req import Request
 from action0.req import Response
 from action0.req.body import AsyncIterableBody
@@ -79,6 +80,11 @@ def _can_be_sent_again(body: object) -> bool:
     :param body: the body of the request
     :return: ``False`` if the body is known to be readable once only
     """
+    if isinstance(body, MultipartBody):
+        # as often as each of its parts: a form with a file given by its
+        # path can be sent again, one with a part streaming from a
+        # generator cannot
+        return all(_can_be_sent_again(part.content) for _, part in body.parts)
     if isinstance(body, (IterableBody, AsyncIterableBody)):
         # set by the body for a source that is an iterator
         return not getattr(body, "_single_use", False)

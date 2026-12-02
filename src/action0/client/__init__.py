@@ -60,6 +60,7 @@ from .fields import form_field
 from .fields import header
 from .fields import json_body
 from .fields import json_field
+from .fields import multipart_field
 from .fields import path_param
 from .fields import query
 from .flow import AsyncRunner
@@ -149,6 +150,7 @@ __all__ = [
     "json_body",
     "json_field",
     "jwt_encode",
+    "multipart_field",
     "path_param",
     "query",
     "reserved_field_names",
