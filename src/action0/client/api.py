@@ -9,8 +9,14 @@ from __future__ import annotations
 from concurrent.futures import Future
 from typing import TYPE_CHECKING
 from typing import Any
+from typing import AsyncIterator
 from typing import Awaitable
+from typing import Callable
+from typing import Concatenate
+from typing import Coroutine
 from typing import Generic
+from typing import Iterator
+from typing import ParamSpec
 from typing import TypeVar
 from typing import overload
 
@@ -25,6 +31,7 @@ from ._parse import ParseOnce
 from ._redact import redacted_url
 from .backend import Backend
 from .backend import BackendT_co
+from .flow import Steps
 from .operation import Operation
 
 if TYPE_CHECKING:
@@ -33,6 +40,9 @@ if TYPE_CHECKING:
 
 R = TypeVar("R")
 """The parsed result type of the operation being sent."""
+
+P = ParamSpec("P")
+"""The parameters of a portable function, behind its :py:class:`~action0.client.flow.Steps`."""
 
 
 class APIClient(Generic[BackendT_co]):
@@ -222,6 +232,184 @@ class APIClient(Generic[BackendT_co]):
         request.meta[PARSE_KEY] = parse
         backend = self._backend
         return backend.map(backend.send(request), parse)
+
+    def _steps(self) -> tuple[Any, Steps]:
+        """
+        What portable code runs with on this client's backend.
+
+        :return: the backend's runner and the steps built on it
+        :raises TypeError: if the backend cannot run portable code
+        """
+        runner = getattr(self._backend, "runner", None)
+        if runner is None:
+            raise TypeError(
+                f"{self._backend!r} cannot run portable code: it has no runner. Backends"
+                " built on the base classes and on the wrapper base classes have one; a"
+                " backend of your own needs a `runner` property returning the runner of"
+                " its execution model (see action0.client.flow)"
+            )
+        return runner, Steps(self, runner)
+
+    # The typing facade of run() and iterate() mirrors send(): what comes
+    # back is wrapped the way the backend wraps things, which only
+    # overloads on the self type can say (see send()).
+    #
+    # (For their docstrings: the documentation tool inserts the list of
+    # overloads after the FIRST paragraph, so that one must not end in
+    # "::" with its code block following.)
+    @overload
+    def run(
+        self: APIClient[Backend[Response]],
+        flow: Callable[Concatenate[Steps, P], Coroutine[Any, Any, R]],
+        *args: P.args,
+        **kwargs: P.kwargs,
+    ) -> R: ...
+
+    @overload
+    def run(
+        self: APIClient[Backend[Deferred[Response]]],
+        flow: Callable[Concatenate[Steps, P], Coroutine[Any, Any, R]],
+        *args: P.args,
+        **kwargs: P.kwargs,
+    ) -> Deferred[R]: ...
+
+    @overload
+    def run(
+        self: APIClient[Backend[Awaitable[Response]]],
+        flow: Callable[Concatenate[Steps, P], Coroutine[Any, Any, R]],
+        *args: P.args,
+        **kwargs: P.kwargs,
+    ) -> Awaitable[R]: ...
+
+    @overload
+    def run(
+        self: APIClient[Backend[Future[Response]]],
+        flow: Callable[Concatenate[Steps, P], Coroutine[Any, Any, R]],
+        *args: P.args,
+        **kwargs: P.kwargs,
+    ) -> Future[R]: ...
+
+    @overload
+    def run(
+        self,
+        flow: Callable[Concatenate[Steps, P], Coroutine[Any, Any, R]],
+        *args: P.args,
+        **kwargs: P.kwargs,
+    ) -> Any: ...
+
+    def run(self, flow: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
+        """
+        Run portable code: a coroutine function that takes a
+        :py:class:`~action0.client.flow.Steps` first and awaits only
+        what that offers — logic over several requests, written once
+        for every execution model (see :py:mod:`action0.client.flow`).
+
+        Example::
+
+            async def all_items(api: Steps, shelf: str) -> list[Item]:
+                items: list[Item] = []
+                page = await api.send(ListItems(shelf=shelf))
+                while True:
+                    items += page.items
+                    if page.next_url is None:
+                        return items
+                    page = await api.send(follow(ListItems(shelf=shelf), page.next_url))
+
+
+            items = client.run(all_items, "a")  # with a sync backend
+            items = await client.run(all_items, "a")  # with an async backend
+
+        :param flow: the coroutine function
+        :param \\*args: its arguments after the steps
+        :param \\*\\*kwargs: its keyword arguments
+        :return: what it returns, wrapped according to the backend's
+                 execution model, like the result of :py:meth:`send`:
+                 plain for a sync backend, awaitable for an async one,
+                 a Deferred for Twisted, a Future for the thread pool
+        :raises TypeError: if the backend cannot run portable code
+        :raises RuntimeError: on a backend without an event loop, if the
+                              code awaits something other than its steps
+        """
+        runner, steps = self._steps()
+        return runner.run(flow(steps, *args, **kwargs))
+
+    @overload
+    def iterate(
+        self: APIClient[Backend[Response]],
+        flow: Callable[Concatenate[Steps, P], AsyncIterator[R]],
+        *args: P.args,
+        **kwargs: P.kwargs,
+    ) -> Iterator[R]: ...
+
+    @overload
+    def iterate(
+        self: APIClient[Backend[Deferred[Response]]],
+        flow: Callable[Concatenate[Steps, P], AsyncIterator[R]],
+        *args: P.args,
+        **kwargs: P.kwargs,
+    ) -> AsyncIterator[R]: ...
+
+    @overload
+    def iterate(
+        self: APIClient[Backend[Awaitable[Response]]],
+        flow: Callable[Concatenate[Steps, P], AsyncIterator[R]],
+        *args: P.args,
+        **kwargs: P.kwargs,
+    ) -> AsyncIterator[R]: ...
+
+    @overload
+    def iterate(
+        self: APIClient[Backend[Future[Response]]],
+        flow: Callable[Concatenate[Steps, P], AsyncIterator[R]],
+        *args: P.args,
+        **kwargs: P.kwargs,
+    ) -> Iterator[R]: ...
+
+    @overload
+    def iterate(
+        self,
+        flow: Callable[Concatenate[Steps, P], AsyncIterator[R]],
+        *args: P.args,
+        **kwargs: P.kwargs,
+    ) -> Any: ...
+
+    def iterate(self, flow: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
+        """
+        Iterate over what portable code yields: an async generator
+        function that takes a :py:class:`~action0.client.flow.Steps`
+        first — for results that should arrive as they are fetched
+        instead of all at once.
+
+        Example::
+
+            async def each_item(api: Steps, shelf: str) -> AsyncIterator[Item]:
+                page = await api.send(ListItems(shelf=shelf))
+                while True:
+                    for item in page.items:
+                        yield item
+                    if page.next_url is None:
+                        return
+                    page = await api.send(follow(ListItems(shelf=shelf), page.next_url))
+
+
+            for item in client.iterate(each_item, "a"):  # sync backend
+                ...
+            async for item in client.iterate(each_item, "a"):  # async backend
+                ...
+
+        Requests are made as the items are asked for: a loop that stops
+        early leaves the remaining pages unfetched.
+
+        :param flow: the async generator function
+        :param \\*args: its arguments after the steps
+        :param \\*\\*kwargs: its keyword arguments
+        :return: an iterator for a sync or thread-pool backend (which
+                 blocks while a request is made), an async iterator for
+                 an async or Twisted backend
+        :raises TypeError: if the backend cannot run portable code
+        """
+        runner, steps = self._steps()
+        return runner.iterate(flow(steps, *args, **kwargs))
 
     def __repr__(self) -> str:
         """

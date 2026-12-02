@@ -19,6 +19,7 @@ retries
 caching
 auth
 operations
+followups
 testing
 custom-backends
 recipes

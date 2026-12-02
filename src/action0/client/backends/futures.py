@@ -15,6 +15,7 @@ from action0.req import Request
 from action0.req import Response
 
 from ..backend import Backend
+from ..flow import FutureRunner
 
 T = TypeVar("T")
 S = TypeVar("S")
@@ -91,6 +92,13 @@ class ThreadPoolBackend:
                  its result is retrieved
         """
         return self._pool.submit(self._inner.send, request)
+
+    @property
+    def runner(self) -> FutureRunner:
+        """How this backend runs portable multi-request code (see
+        :py:mod:`action0.client.flow`): in one thread of the pool, step
+        by step on the wrapped synchronous backend."""
+        return FutureRunner(self._inner.send, self._pool)
 
     def map(self, result: "Future[T]", fn: Callable[[T], S]) -> "Future[S]":
         """

@@ -13,9 +13,11 @@ module but finds no ``test_*`` functions in it.
 from concurrent.futures import Future
 from dataclasses import dataclass
 from typing import Any
+from typing import AsyncIterator
 from typing import Awaitable
 from typing import Callable
 from typing import Generic
+from typing import Iterator
 from typing import TypeVar
 from typing import assert_type
 from typing import cast
@@ -36,7 +38,9 @@ from action0.client import JsonOperation
 from action0.client import JWTSigner
 from action0.client import OAuth2ClientCredentials
 from action0.client import Operation
+from action0.client import Steps
 from action0.client import SyncBackendWrapper
+from action0.client import follow
 from action0.client import path_param
 from action0.client.backends.aiohttp import AiohttpBackend
 from action0.client.backends.futures import ThreadPoolBackend
@@ -363,6 +367,58 @@ def check_api_client_subclass_escape_hatch() -> None:
     assert_type(client.send(GetItem(item_id=1)), Box[Item])
     # the concrete backend type survives the subclass
     assert_type(client.backend, BoxBackend)
+
+
+async def _all_items(api: Steps, shelf: str, limit: int = 10) -> list[Item]:
+    """Portable code: a coroutine function over the steps."""
+    first = await api.send(GetItem(item_id=1))
+    assert_type(first, Item)  # intermediate results are typed on every backend
+    assert_type(await api.send(follow(GetItem(item_id=1), "/items/2")), Item)
+    assert_type(api.sleep(1.0), Awaitable[None])
+    return [first]
+
+
+async def _each_item(api: Steps, shelf: str) -> AsyncIterator[Item]:
+    """Portable code that yields."""
+    yield await api.send(GetItem(item_id=1))
+
+
+def check_run_follows_the_backend() -> None:
+    """run() wraps the result of portable code the way send() wraps results."""
+    sync_client = APIClient(RequestsBackend(), "https://api.example.com")
+    assert_type(sync_client.run(_all_items, "a"), list[Item])
+    assert_type(sync_client.run(_all_items, "a", limit=5), list[Item])
+    async_client = APIClient(AsyncHttpxBackend(), "https://api.example.com")
+    assert_type(async_client.run(_all_items, "a"), Awaitable[list[Item]])
+    deferred_client = APIClient(TwistedBackend(), "https://api.example.com")
+    assert_type(deferred_client.run(_all_items, "a"), Deferred[list[Item]])
+    pool_client = APIClient(ThreadPoolBackend(RequestsBackend()), "https://api.example.com")
+    assert_type(pool_client.run(_all_items, "a"), Future[list[Item]])
+    # through wrappers
+    retrying = APIClient(RetryingAsyncBackend(AsyncStubBackend()), "https://api.example.com")
+    assert_type(retrying.run(_all_items, "a"), Awaitable[list[Item]])
+    # the arguments behind the steps are checked against the function
+    sync_client.run(_all_items)  # type: ignore[call-overload]  # pyright: ignore[reportCallIssue]  # ty: ignore[no-matching-overload]
+    sync_client.run(_all_items, 1)  # type: ignore[call-overload]  # pyright: ignore[reportArgumentType]  # ty: ignore[no-matching-overload]
+
+
+def check_iterate_follows_the_backend() -> None:
+    """iterate() gives a blocking iterator or an async one, by backend."""
+    sync_client = APIClient(RequestsBackend(), "https://api.example.com")
+    assert_type(sync_client.iterate(_each_item, "a"), Iterator[Item])
+    async_client = APIClient(AsyncHttpxBackend(), "https://api.example.com")
+    assert_type(async_client.iterate(_each_item, "a"), AsyncIterator[Item])
+    deferred_client = APIClient(TwistedBackend(), "https://api.example.com")
+    assert_type(deferred_client.iterate(_each_item, "a"), AsyncIterator[Item])
+    pool_client = APIClient(ThreadPoolBackend(RequestsBackend()), "https://api.example.com")
+    assert_type(pool_client.iterate(_each_item, "a"), Iterator[Item])
+
+
+def check_follow_keeps_the_result_type() -> None:
+    """follow() gives an operation of the same result type."""
+    assert_type(follow(GetItem(item_id=1), "/items/2"), Operation[Item])
+    sync_client = APIClient(RequestsBackend(), "https://api.example.com")
+    assert_type(sync_client.send(follow(GetItem(item_id=1), "/items/2")), Item)
 
 
 def check_only_backends_accepted() -> None:

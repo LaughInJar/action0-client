@@ -39,6 +39,27 @@ numbers follow [Semantic Versioning](https://semver.org/).
   without I/O (sync and async), and the number of Python calls inside
   the `action0` packages. A test holds a limit on that number, so a
   change that makes sending more expensive does not go unnoticed.
+- Logic over several requests, written once for every execution model:
+  `APIClient.run()` runs a coroutine function that takes a `Steps`
+  object and awaits only `api.send(operation)` and `api.sleep(seconds)`.
+  The result comes back the way the backend delivers results — the
+  value on a sync backend, an awaitable on asyncio, a Deferred on
+  Twisted, a Future on the thread pool — and is typed accordingly;
+  inside the function, `await api.send(op)` is the operation's result
+  type everywhere. On a sync backend the function runs to its end
+  inside the call, since every step is done on the spot.
+- `APIClient.iterate()` does the same for an async generator function:
+  an iterator on sync and thread-pool backends, an async iterator
+  otherwise, fetching as the items are asked for.
+- `follow(operation, url)`: the same operation sent to a URL that a
+  response handed out, such as the link to the next page. A relative
+  link is resolved against the operation's own URL; a link to another
+  origin is refused unless `allow_other_origin=True`, so credentials do
+  not follow a link elsewhere.
+- Backends offer portable code through a `runner` property: the base
+  classes, the wrapper base classes and `ThreadPoolBackend` have one;
+  `SyncRunner`, `AsyncRunner`, `DeferredRunner` and `FutureRunner` are
+  there for backends of your own.
 
 ### Changed
 

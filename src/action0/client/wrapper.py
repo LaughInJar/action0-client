@@ -31,6 +31,9 @@ from action0.req import Request
 from action0.req import Response
 
 from .backend import Backend
+from .flow import AsyncRunner
+from .flow import DeferredRunner
+from .flow import SyncRunner
 
 if TYPE_CHECKING:
     # twisted is an optional dependency: only the type checker sees this
@@ -90,6 +93,14 @@ class SyncBackendWrapper:
         :return: the response
         """
         return self._inner.send(request)
+
+    @property
+    def runner(self) -> SyncRunner:
+        """How portable multi-request code runs on this backend (see
+        :py:mod:`action0.client.flow`): step by step, each one sent
+        through this wrapper — so what the wrapper adds applies to
+        every request of such code."""
+        return SyncRunner(self.send)
 
     def map(self, result: T, fn: Callable[[T], S]) -> S:
         """
@@ -170,6 +181,14 @@ class AsyncBackendWrapper:
         """
         return await self._inner.send(request)
 
+    @property
+    def runner(self) -> AsyncRunner:
+        """How portable multi-request code runs on this backend (see
+        :py:mod:`action0.client.flow`): as a coroutine, each request
+        sent through this wrapper — so what the wrapper adds applies to
+        every request of such code."""
+        return AsyncRunner(self.send)
+
     def map(self, result: Awaitable[T], fn: Callable[[T], S]) -> Awaitable[S]:
         """
         Apply a function inside an awaitable result of :py:meth:`send`,
@@ -242,6 +261,17 @@ class DeferredBackendWrapper:
         :return: a Deferred firing with the response
         """
         return self._inner.send(request)
+
+    @property
+    def runner(self) -> DeferredRunner:
+        """How portable multi-request code runs on this backend (see
+        :py:mod:`action0.client.flow`): as a coroutine wrapped in a
+        Deferred, each request sent through this wrapper — so what the
+        wrapper adds applies to every request of such code. Waits are
+        scheduled on the reactor of the wrapped backend, if it keeps
+        one."""
+        inner = getattr(self._inner, "runner", None)
+        return DeferredRunner(self.send, getattr(inner, "reactor", None))
 
     def map(self, result: "Deferred[T]", fn: Callable[[T], S]) -> "Deferred[S]":
         """

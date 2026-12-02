@@ -155,6 +155,36 @@ Transport problems surface uniformly as `TransportError`/`TimeoutError`,
 API-level problems (unexpected status, malformed payload) as `APIError` —
 regardless of the HTTP library underneath.
 
+### Several requests, written once
+
+Logic that takes more than one request — all pages of a listing, a job
+that is polled — is a coroutine function over a `Steps` object, and the
+client runs it on whatever its backend is:
+
+```python
+from action0.client import Steps, follow
+
+
+async def all_items(api: Steps, shelf: str) -> list[Item]:
+    items: list[Item] = []
+    operation = ListItems(shelf=shelf)
+    page = await api.send(operation)  # ItemPage, on every backend
+    while True:
+        items += page.items
+        if page.next_url is None:
+            return items
+        page = await api.send(follow(operation, page.next_url))
+
+
+items = sync_client.run(all_items, "a")  # list[Item]
+items = await async_client.run(all_items, "a")  # the same function
+```
+
+`follow()` sends an operation to a URL a response handed out — the link
+to the next page — and refuses to carry credentials to another origin.
+`client.iterate()` hands out results as they are fetched. See the
+[guide](https://laughinjar.github.io/action0-client/usage/followups.html).
+
 ### Large response bodies
 
 Each request chooses how its response body is handed over: preloaded
