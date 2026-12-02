@@ -68,6 +68,9 @@ from typing import TypeVar
 from action0.req import Request
 from action0.req import Response
 
+from .flow import AsyncRunner
+from .flow import DeferredRunner
+from .flow import SyncRunner
 from .hooks import Hook
 
 if TYPE_CHECKING:
@@ -333,6 +336,12 @@ class BaseSyncBackend(_BaseBackend, ABC):
         :return: the response
         """
 
+    @property
+    def runner(self) -> SyncRunner:
+        """How this backend runs portable multi-request code (see
+        :py:mod:`action0.client.flow`): on the spot, step by step."""
+        return SyncRunner(self.send)
+
     def map(self, result: T, fn: Callable[[T], S]) -> S:
         """
         Apply a function to a result of :py:meth:`send` — synchronously
@@ -422,6 +431,12 @@ class BaseAsyncBackend(_BaseBackend, ABC):
         :param request: the request to send
         :return: (an awaitable of) the response
         """
+
+    @property
+    def runner(self) -> AsyncRunner:
+        """How this backend runs portable multi-request code (see
+        :py:mod:`action0.client.flow`): as the coroutine it is."""
+        return AsyncRunner(self.send)
 
     def map(self, result: Awaitable[T], fn: Callable[[T], S]) -> Awaitable[S]:
         """
@@ -535,6 +550,14 @@ class BaseDeferredBackend(_BaseBackend, ABC):
         :param request: the request to send
         :return: a Deferred firing with the response
         """
+
+    @property
+    def runner(self) -> DeferredRunner:
+        """How this backend runs portable multi-request code (see
+        :py:mod:`action0.client.flow`): as a coroutine wrapped in a
+        Deferred. Waits are scheduled on the backend's reactor, if it
+        keeps one."""
+        return DeferredRunner(self.send, getattr(self, "_reactor", None))
 
     def map(self, result: Deferred[T], fn: Callable[[T], S]) -> Deferred[S]:
         """

@@ -17,6 +17,8 @@ from action0.client import (
     RetryingDeferredBackend,
 )
 from action0.client import SyncBackendWrapper, AsyncBackendWrapper, DeferredBackendWrapper
+from action0.client import Steps, follow
+from action0.client import SyncRunner, AsyncRunner, DeferredRunner, FutureRunner
 from action0.client import ClientError, TransportError, TimeoutError, APIError
 ```
 
@@ -81,6 +83,13 @@ from action0.client.testing import StubBackend, AsyncStubBackend, DeferredStubBa
 .. automodule:: action0.client.api
    :members:
    :special-members: __repr__
+```
+
+## Follow-up requests
+
+```{eval-rst}
+.. automodule:: action0.client.flow
+   :members:
 ```
 
 ## Hooks

@@ -53,7 +53,10 @@ def iter_pokemon(client: PokeAPIClient[SyncBackend], page_size: int = 100) -> It
 ```
 
 Generators are lazy, so the loop stops requesting as soon as the caller
-stops consuming (`itertools.islice` and friends). The runnable version —
+stops consuming (`itertools.islice` and friends). For an API that hands
+out the URL of the next page instead of an offset, and for writing such
+a loop once for sync and async backends alike, see
+{doc}`followups`. The runnable version —
 operations, client and this loop against the real, public PokéAPI —
 lives in
 [examples/pokeapi.py](https://github.com/LaughInJar/action0-client/blob/main/examples/pokeapi.py).

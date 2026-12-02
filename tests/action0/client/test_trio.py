@@ -23,6 +23,7 @@ from action0.client import BodyMode
 from action0.client import Client
 from action0.client import JsonOperation
 from action0.client import RequestOptions
+from action0.client import Steps
 from action0.client import query
 from action0.client.backends.httpx import AsyncHttpxBackend
 from action0.client.testing import AsyncStubBackend
@@ -84,6 +85,34 @@ class TrioStubTestCase(unittest.TestCase):
             return await client.send(Ping(q="x"))
 
         self.assertEqual(trio.run(main), {"pong": True})
+
+
+class TrioPortableCodeTestCase(unittest.TestCase):
+    """
+    tests for portable code (``APIClient.run``) under trio
+    """
+
+    def test_run_and_sleep_under_trio(self) -> None:
+        """
+        Test that portable code runs on a trio loop, and that its
+        ``api.sleep()`` waits with trio's timer there (asyncio's would
+        fail without an asyncio loop).
+        """
+
+        async def twice(api: Steps) -> list[Any]:
+            first = await api.send(Ping(q="1"))
+            await api.sleep(0.01)
+            return [first, await api.send(Ping(q="2"))]
+
+        async def main() -> Any:
+            backend = AsyncStubBackend(Response(200, body='{"pong": true}'))
+            started = trio.current_time()
+            result = await APIClient(backend, "https://api.example.com/v1").run(twice)
+            return result, trio.current_time() - started
+
+        result, waited = trio.run(main)
+        self.assertEqual(result, [{"pong": True}, {"pong": True}])
+        self.assertGreaterEqual(waited, 0.01)
 
 
 class TrioHttpxTestCase(unittest.TestCase):

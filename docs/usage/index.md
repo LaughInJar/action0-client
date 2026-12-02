@@ -18,6 +18,7 @@ errors
 retries
 caching
 operations
+followups
 testing
 custom-backends
 recipes

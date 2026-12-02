@@ -20,6 +20,7 @@ import asyncio
 import contextlib
 import gc
 import unittest
+from collections.abc import AsyncIterator
 from collections.abc import Awaitable
 from collections.abc import Callable
 from concurrent.futures import Future
@@ -40,7 +41,9 @@ from action0.client import BaseSyncBackend
 from action0.client import JsonOperation
 from action0.client import PayloadError
 from action0.client import RetryPolicy
+from action0.client import Steps
 from action0.client import TransportError
+from action0.client import follow
 from action0.client import query
 from action0.client._parse import PARSE_KEY
 from action0.client._parse import ParseOnce
@@ -555,3 +558,82 @@ class NoGarbageTestCase(unittest.IsolatedAsyncioTestCase):
                 await sending
 
         self.assertEqual(await left_for_the_collector_async(send), 0)
+
+
+async def two_pings(api: Steps) -> int:
+    """Portable code: two requests, the second to a URL built from the first's."""
+    first = Ping(q="1")
+    await api.send(first)
+    await api.send(follow(first, "?q=2"))
+    return 2
+
+
+async def each_ping(api: Steps) -> AsyncIterator[int]:
+    """Portable code that yields after each of two requests."""
+    for number in (1, 2):
+        await api.send(Ping(q=str(number)))
+        yield number
+
+
+class PortableCodeNoGarbageTestCase(unittest.IsolatedAsyncioTestCase):
+    """
+    tests that running portable code (``APIClient.run`` and
+    ``APIClient.iterate``) leaves nothing for the cycle collector: a
+    coroutine driven to its end by hand is as clean as one an event loop
+    runs — for results and for errors
+    """
+
+    def test_sync(self) -> None:
+        """
+        Test a sync backend, where the code is run on the spot: run,
+        iterate (to the end and given up early), and a run that ends in
+        the error of a step.
+        """
+        client = APIClient(PlainSyncBackend(pong), BASE_URL)
+        self.assertEqual(left_for_the_collector(lambda number: client.run(two_pings)), 0)
+        self.assertEqual(left_for_the_collector(lambda number: list(client.iterate(each_ping))), 0)
+        self.assertEqual(left_for_the_collector(lambda number: next(client.iterate(each_ping))), 0)
+
+        failing = APIClient(PlainSyncBackend(missing), BASE_URL)
+
+        def fails(number: int) -> None:
+            with self.assertRaises(APIError):
+                failing.run(two_pings)
+
+        self.assertEqual(left_for_the_collector(fails), 0)
+
+    async def test_async(self) -> None:
+        """
+        Test an async backend, where the code is an ordinary coroutine.
+        """
+        client = APIClient(PlainAsyncBackend(pong), BASE_URL)
+
+        async def run(number: int) -> None:
+            await client.run(two_pings)
+
+        async def iterate(number: int) -> None:
+            async for _ in client.iterate(each_ping):
+                pass
+
+        self.assertEqual(await left_for_the_collector_async(run), 0)
+        self.assertEqual(await left_for_the_collector_async(iterate), 0)
+
+    def test_deferred(self) -> None:
+        """
+        Test a Twisted backend, where the code is wrapped in a Deferred.
+        """
+        client = APIClient(PlainDeferredBackend(pong), BASE_URL)
+        self.assertEqual(
+            left_for_the_collector(lambda number: deferred_result(client.run(two_pings))), 0
+        )
+
+    def test_thread_pool(self) -> None:
+        """
+        Test the thread-pool backend, where the code runs in a pool
+        thread.
+        """
+        with ThreadPoolBackend(PlainSyncBackend(pong)) as backend:
+            client = APIClient(backend, BASE_URL)
+            self.assertEqual(
+                left_for_the_collector(lambda number: client.run(two_pings).result(timeout=5)), 0
+            )
