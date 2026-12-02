@@ -127,6 +127,19 @@ class RequestOptionsTestCase(unittest.TestCase):
             " spool_dir='/var/tmp', retry_safe=True)",
         )
 
+    def test_auth_option(self) -> None:
+        """
+        Test the opt-out of authentication: undecided by default, and
+        merged like every other field.
+        """
+        request = Request("https://api.example.com/public")
+        self.assertIsNone(RequestOptions.of(request).auth)
+        RequestOptions(auth=False).apply(request)
+        RequestOptions(retry_safe=True).apply(request)
+        self.assertEqual(
+            repr(RequestOptions.of(request)), "RequestOptions(retry_safe=True, auth=False)"
+        )
+
     def test_negative_spool_memory_is_refused(self) -> None:
         """
         Test that a nonsensical threshold fails where it is written, not

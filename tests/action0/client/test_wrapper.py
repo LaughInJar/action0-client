@@ -9,11 +9,13 @@ from twisted.internet.defer import succeed
 
 from action0.client import APIClient
 from action0.client import AsyncBackendWrapper
+from action0.client import AuthAsyncBackend
 from action0.client import Backend
 from action0.client import Client
 from action0.client import DeferredBackendWrapper
 from action0.client import Hook
 from action0.client import JsonOperation
+from action0.client import OAuth2ClientCredentials
 from action0.client import RetryPolicy
 from action0.client import SyncBackendWrapper
 from action0.client.caching import CachingAsyncBackend
@@ -319,6 +321,40 @@ class StackingOrderTestCase(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await backend.send(Request(URL))).body_str(), "fetched")
         self.assertEqual(self.log, ["acquired", "acquired"])
         self.assertEqual(self.hook.sends, 2)
+
+    async def test_auth_goes_innermost(self) -> None:
+        """
+        Test the documented place of the auth wrapper, cache → retry →
+        throttle → auth → backend: every attempt is signed with the
+        token, the token request passes neither the throttle nor the
+        retry nor the cache, and a cache hit needs no token at all.
+        """
+        api_answers = [Response(503), Response(200, body="fetched")]
+        seen: list[tuple[str, str]] = []
+
+        def server(request: Request) -> Response:
+            if request.url.path == "/token":
+                seen.append(("token", ""))
+                return Response(200, body='{"access_token": "t0k3n", "expires_in": 3600}')
+            seen.append(("api", request.headers.get("Authorization", "")))
+            return api_answers.pop(0)
+
+        auth = OAuth2ClientCredentials("https://auth.example.com/token", "id", "secret")
+        inner = AsyncStubBackend(server, hooks=[self.hook])
+        backend = CachingAsyncBackend(
+            RetryingAsyncBackend(
+                AsyncThrottle(AuthAsyncBackend(inner, auth), self.log), self.policy
+            )
+        )
+        self.assertEqual((await backend.send(Request(URL))).body_str(), "fetched")
+        self.assertEqual(seen, [("token", ""), ("api", "Bearer t0k3n"), ("api", "Bearer t0k3n")])
+        # the throttle: once per attempt, and not for the token request
+        self.assertEqual(self.log, ["acquired", "acquired"])
+        # the backend's hooks see everything that is sent
+        self.assertEqual(self.hook.sends, 3)
+
+        self.assertEqual((await backend.send(Request(URL))).body_str(), "fetched")
+        self.assertEqual(len(seen), 3)
 
     def test_throttle_outside_the_retry_is_passed_once(self) -> None:
         """

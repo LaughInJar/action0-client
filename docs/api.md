@@ -17,6 +17,9 @@ from action0.client import (
     RetryingDeferredBackend,
 )
 from action0.client import SyncBackendWrapper, AsyncBackendWrapper, DeferredBackendWrapper
+from action0.client import AuthSyncBackend, AuthAsyncBackend, AuthDeferredBackend
+from action0.client import Signer, TokenAuth, Token, TokenError
+from action0.client import OAuth2ClientCredentials, JWTSigner, jwt_encode
 from action0.client import ClientError, TransportError, TimeoutError, APIError
 ```
 
@@ -112,6 +115,14 @@ from action0.client.testing import StubBackend, AsyncStubBackend, DeferredStubBa
 .. automodule:: action0.client.caching
    :members:
    :inherited-members:
+```
+
+## Authentication
+
+```{eval-rst}
+.. automodule:: action0.client.auth
+   :members:
+   :special-members: __repr__
 ```
 
 ## Errors

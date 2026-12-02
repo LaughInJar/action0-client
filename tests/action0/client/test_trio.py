@@ -19,9 +19,11 @@ import httpx
 import trio
 
 from action0.client import APIClient
+from action0.client import AuthAsyncBackend
 from action0.client import BodyMode
 from action0.client import Client
 from action0.client import JsonOperation
+from action0.client import OAuth2ClientCredentials
 from action0.client import RequestOptions
 from action0.client import query
 from action0.client.backends.httpx import AsyncHttpxBackend
@@ -84,6 +86,52 @@ class TrioStubTestCase(unittest.TestCase):
             return await client.send(Ping(q="x"))
 
         self.assertEqual(trio.run(main), {"pong": True})
+
+
+class TrioAuthTestCase(unittest.TestCase):
+    """
+    tests for the auth wrapper under trio, where the senders that need a
+    token queue up at a trio lock
+    """
+
+    def test_tasks_share_one_token_request_under_trio(self) -> None:
+        """
+        Test ``lock_factory=trio.Lock``: several trio tasks need a token
+        at once, one token request is made, all are answered.
+        """
+        token_requests = 0
+
+        def server(request: Request) -> Response:
+            nonlocal token_requests
+            if request.url.path == "/token":
+                token_requests += 1
+                return Response(200, body='{"access_token": "t0k3n", "expires_in": 3600}')
+            return Response(200, body=json.dumps({"auth": request.headers["Authorization"]}))
+
+        class Slow(AsyncStubBackend):
+            """Suspends in every send, so that the tasks really overlap."""
+
+            async def _send(self, request: Request) -> Response:
+                await trio.sleep(0.01)
+                return await super()._send(request)
+
+        results: list[Any] = []
+
+        async def main() -> None:
+            auth = OAuth2ClientCredentials("https://auth.example.com/token", "id", "secret")
+            backend = AuthAsyncBackend(Slow(server), auth, lock_factory=trio.Lock)
+            client = APIClient(backend, "https://api.example.com/v1")
+
+            async def send() -> None:
+                results.append(await client.send(Ping(q="x")))
+
+            async with trio.open_nursery() as nursery:
+                for _ in range(5):
+                    nursery.start_soon(send)
+
+        trio.run(main)
+        self.assertEqual(results, [{"auth": "Bearer t0k3n"}] * 5)
+        self.assertEqual(token_requests, 1)
 
 
 class TrioHttpxTestCase(unittest.TestCase):

@@ -33,13 +33,19 @@ from twisted.internet.task import Clock
 
 from action0.client import APIClient
 from action0.client import APIError
+from action0.client import AuthAsyncBackend
+from action0.client import AuthDeferredBackend
+from action0.client import AuthSyncBackend
 from action0.client import Backend
 from action0.client import BaseAsyncBackend
 from action0.client import BaseDeferredBackend
 from action0.client import BaseSyncBackend
 from action0.client import JsonOperation
+from action0.client import JWTSigner
+from action0.client import OAuth2ClientCredentials
 from action0.client import PayloadError
 from action0.client import RetryPolicy
+from action0.client import TokenError
 from action0.client import TransportError
 from action0.client import query
 from action0.client._parse import PARSE_KEY
@@ -555,3 +561,241 @@ class NoGarbageTestCase(unittest.IsolatedAsyncioTestCase):
                 await sending
 
         self.assertEqual(await left_for_the_collector_async(send), 0)
+
+
+TOKEN_URL = "https://auth.example.com/oauth2/token"
+
+
+class TokenServer:
+    """
+    A token endpoint and an API in one, for the auth wrappers: issues
+    numbered tokens and refuses API requests with a token that is not
+    the newest one once :py:attr:`rotating` is set — so that every send
+    is rejected once and sent again.
+    """
+
+    def __init__(self) -> None:
+        self.issued = 0
+        self.rotating = False
+        self.down = False
+
+    def __call__(self, request: Request) -> Response:
+        """
+        :param request: a token request or an API request
+        :return: the answer
+        """
+        if request.url.as_str() == TOKEN_URL:
+            if self.down:
+                return Response(503, body="try later", request=request)
+            self.issued += 1
+            return Response(
+                200,
+                body=f'{{"access_token": "token-{self.issued}", "expires_in": 3600}}',
+                request=request,
+            )
+        if self.rotating and request.headers.get("Authorization") != f"Bearer token-{self.issued}":
+            return Response(401, request=request)
+        if self.rotating:
+            # the token just used is the old one for the next request
+            self.issued += 1
+        return pong(request)
+
+
+def token_auth() -> OAuth2ClientCredentials:
+    """
+    :return: the token auth used by the auth cases
+    """
+    return OAuth2ClientCredentials(TOKEN_URL, "my-id", "my-secret")
+
+
+class AuthNoGarbageTestCase(unittest.IsolatedAsyncioTestCase):
+    """
+    tests that the auth wrappers leave nothing for the cycle collector
+    either: with a token in hand, with a token that is rejected and
+    replaced on every send, with a token endpoint that fails, and with
+    a signer — bare and inside a retrying wrapper
+    """
+
+    def test_sync(self) -> None:
+        """
+        Test the synchronous auth wrapper.
+        """
+        for name, client, raises in self.sync_clients():
+            with self.subTest(case=name):
+
+                def send(number: int) -> None:
+                    if raises is None:
+                        client.send(Ping(q=str(number)))
+                    else:
+                        with self.assertRaises(raises):
+                            client.send(Ping(q=str(number)))
+
+                self.assertEqual(left_for_the_collector(send), 0)
+
+    def sync_clients(self) -> "list[tuple[str, APIClient[Any], type[Exception] | None]]":
+        """
+        :return: the cases of the sync test: a name, the client, and the
+                 error every send ends in
+        """
+        rotating = TokenServer()
+        rotating.rotating = True
+        down = TokenServer()
+        down.down = True
+        return [
+            (
+                "token in hand",
+                APIClient(
+                    AuthSyncBackend(PlainSyncBackend(TokenServer()), token_auth()), BASE_URL
+                ),
+                None,
+            ),
+            (
+                "token rejected and replaced on every send",
+                APIClient(AuthSyncBackend(PlainSyncBackend(rotating), token_auth()), BASE_URL),
+                None,
+            ),
+            (
+                "token endpoint down",
+                APIClient(AuthSyncBackend(PlainSyncBackend(down), token_auth()), BASE_URL),
+                TokenError,
+            ),
+            (
+                "signer",
+                APIClient(AuthSyncBackend(PlainSyncBackend(pong), JWTSigner("key")), BASE_URL),
+                None,
+            ),
+            (
+                "inside a retrying wrapper, 503 then 200",
+                APIClient(
+                    RetryingSyncBackend(
+                        AuthSyncBackend(PlainSyncBackend(unavailable, pong), JWTSigner("key")),
+                        RETRY,
+                        sleep=no_sleep,
+                    ),
+                    BASE_URL,
+                ),
+                None,
+            ),
+        ]
+
+    async def test_async(self) -> None:
+        """
+        Test the asyncio auth wrapper.
+        """
+        rotating = TokenServer()
+        rotating.rotating = True
+        down = TokenServer()
+        down.down = True
+        clients: "list[tuple[str, APIClient[Any], type[Exception] | None]]" = [
+            (
+                "token in hand",
+                APIClient(
+                    AuthAsyncBackend(PlainAsyncBackend(TokenServer()), token_auth()), BASE_URL
+                ),
+                None,
+            ),
+            (
+                "token rejected and replaced on every send",
+                APIClient(AuthAsyncBackend(PlainAsyncBackend(rotating), token_auth()), BASE_URL),
+                None,
+            ),
+            (
+                "token endpoint down",
+                APIClient(AuthAsyncBackend(PlainAsyncBackend(down), token_auth()), BASE_URL),
+                TokenError,
+            ),
+            (
+                "signer",
+                APIClient(AuthAsyncBackend(PlainAsyncBackend(pong), JWTSigner("key")), BASE_URL),
+                None,
+            ),
+            (
+                "inside a retrying wrapper, 503 then 200",
+                APIClient(
+                    RetryingAsyncBackend(
+                        AuthAsyncBackend(PlainAsyncBackend(unavailable, pong), JWTSigner("key")),
+                        RETRY,
+                        sleep=no_async_sleep,
+                    ),
+                    BASE_URL,
+                ),
+                None,
+            ),
+        ]
+        for name, client, raises in clients:
+            with self.subTest(case=name):
+
+                async def send(number: int) -> None:
+                    if raises is None:
+                        await client.send(Ping(q=str(number)))
+                    else:
+                        with self.assertRaises(raises):
+                            await client.send(Ping(q=str(number)))
+
+                self.assertEqual(await left_for_the_collector_async(send), 0)
+
+    def test_deferred(self) -> None:
+        """
+        Test the Twisted auth wrapper.
+        """
+        rotating = TokenServer()
+        rotating.rotating = True
+        down = TokenServer()
+        down.down = True
+        clock = Clock()
+        clients: "list[tuple[str, APIClient[Any], type[Exception] | None]]" = [
+            (
+                "token in hand",
+                APIClient(
+                    AuthDeferredBackend(PlainDeferredBackend(TokenServer()), token_auth()),
+                    BASE_URL,
+                ),
+                None,
+            ),
+            (
+                "token rejected and replaced on every send",
+                APIClient(
+                    AuthDeferredBackend(PlainDeferredBackend(rotating), token_auth()), BASE_URL
+                ),
+                None,
+            ),
+            (
+                "token endpoint down",
+                APIClient(AuthDeferredBackend(PlainDeferredBackend(down), token_auth()), BASE_URL),
+                TokenError,
+            ),
+            (
+                "signer",
+                APIClient(
+                    AuthDeferredBackend(PlainDeferredBackend(pong), JWTSigner("key")), BASE_URL
+                ),
+                None,
+            ),
+            (
+                "inside a retrying wrapper, 503 then 200",
+                APIClient(
+                    RetryingDeferredBackend(
+                        AuthDeferredBackend(
+                            PlainDeferredBackend(unavailable, pong), JWTSigner("key")
+                        ),
+                        RETRY,
+                        reactor=clock,
+                    ),
+                    BASE_URL,
+                ),
+                None,
+            ),
+        ]
+        for name, client, raises in clients:
+            with self.subTest(case=name):
+
+                def send(number: int) -> None:
+                    sent = client.send(Ping(q=str(number)))
+                    clock.advance(0)  # lets the retry wrapper's waits pass
+                    if raises is None:
+                        deferred_result(sent)
+                    else:
+                        with self.assertRaises(raises):
+                            deferred_result(sent)
+
+                self.assertEqual(left_for_the_collector(send), 0)

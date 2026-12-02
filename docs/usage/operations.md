@@ -364,7 +364,10 @@ class PetStoreClient(APIClient[BackendT_co]):
 ```
 
 Default headers fill gaps only — a header the operation sets itself wins.
-For dynamic per-request work (signing, token refresh) override
+A fixed token like this one is all a default header can be: tokens that
+expire and signatures that have to be made for every attempt are the
+job of an [auth backend](auth.md). For other per-request work that is
+done once per send — a request ID, say — override
 {py:meth}`~action0.client.api.APIClient.prepare`.
 
 The complete, runnable version of this client — models, operations,

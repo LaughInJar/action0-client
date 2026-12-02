@@ -115,7 +115,7 @@ class APIClient(Generic[BackendT_co]):
                          refused
         :param headers: default header lines added to every request that
                         does not set them itself — the typical place for
-                        ``Authorization`` and friends
+                        credentials that never change (an API key)
         :raises ValueError: if the base URL names a host without a scheme
         """
         self._backend = backend
@@ -141,15 +141,20 @@ class APIClient(Generic[BackendT_co]):
         :py:attr:`headers` are added — per header field, only if the
         request does not set that field itself.
 
-        Override this for dynamic per-request work like signing or
-        token refresh (call ``super().prepare(request)`` to keep the
-        default-header behavior)::
+        Override this for per-request work that is done once per send
+        (call ``super().prepare(request)`` to keep the default-header
+        behavior)::
 
-            class SignedClient(APIClient[BackendT_co]):
+            class TracedClient(APIClient[BackendT_co]):
                 def prepare(self, request: Request) -> Request:
                     request = super().prepare(request)
-                    request.headers["X-Signature"] = self._sign(request)
+                    request.headers["X-Request-ID"] = uuid.uuid4().hex
                     return request
+
+        Not the place for signatures and tokens: this runs once, before
+        any retry, while a signature has to be made — and a token has to
+        be valid — for every attempt. That is what the auth backends are
+        for, see :py:mod:`action0.client.auth`.
 
         :param request: the request built from an operation
         :return: the request to actually send
