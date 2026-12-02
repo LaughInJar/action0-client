@@ -1,9 +1,12 @@
 import dataclasses
+import math
 import unittest
 from typing import Any
+from typing import cast
 
 from action0.client import BodyMode
 from action0.client import RequestOptions
+from action0.client import Timeout
 from action0.req import Request
 
 URL = "https://api.example.com/translate"
@@ -147,3 +150,99 @@ class RequestOptionsTestCase(unittest.TestCase):
         """
         with self.assertRaises(ValueError):
             RequestOptions(spool_max_memory=-1)
+
+
+class TimeoutTestCase(unittest.TestCase):
+    """
+    tests for :py:class:`action0.client.options.Timeout` and for how
+    request options carry one
+    """
+
+    def test_nothing_is_decided_by_default(self) -> None:
+        """
+        Test the empty timeout and the repr, which shows what is
+        decided.
+        """
+        timeout = Timeout()
+        self.assertEqual((timeout.connect, timeout.read, timeout.total), (None, None, None))
+        self.assertEqual(repr(timeout), "Timeout()")
+        self.assertEqual(repr(Timeout(connect=3, read=4.5)), "Timeout(connect=3, read=4.5)")
+        self.assertEqual(repr(Timeout(total=math.inf)), "Timeout(total=inf)")
+
+    def test_parts_are_keyword_only_and_frozen(self) -> None:
+        """
+        Test that the parts have to be named (three bare numbers would
+        be a riddle) and cannot be changed afterwards.
+        """
+        with self.assertRaises(TypeError):
+            Timeout(3, 4.5)  # type: ignore[call-arg]  # ty: ignore[too-many-positional-arguments]
+        timeout = Timeout(read=1)
+        with self.assertRaises(dataclasses.FrozenInstanceError):
+            timeout.read = 2  # type: ignore[misc]  # ty: ignore[invalid-assignment]
+        self.assertEqual(Timeout(read=1), Timeout(read=1.0))
+        self.assertEqual(len({Timeout(read=1), Timeout(read=1)}), 1)
+
+    def test_parts_must_be_positive_numbers(self) -> None:
+        """
+        Test what a part may be: a positive number, also infinity —
+        nothing else.
+        """
+        for bad in (0, -1, -0.5, math.nan):
+            with self.subTest(value=bad):
+                with self.assertRaisesRegex(ValueError, "must be greater than 0"):
+                    Timeout(read=bad)
+        for bad_type in ("3", True, [1]):
+            with self.subTest(value=bad_type):
+                with self.assertRaisesRegex(TypeError, "must be a number of seconds"):
+                    Timeout(connect=cast("Any", bad_type))
+        self.assertEqual(Timeout(connect=1, read=0.001, total=math.inf).total, math.inf)
+
+    def test_over_completes_part_by_part(self) -> None:
+        """
+        Test laying a more specific timeout over a more general one:
+        decided parts win, undecided ones are filled in — and infinity
+        is a decision.
+        """
+        default = Timeout(connect=3, read=4.5)
+        self.assertEqual(Timeout(read=30).over(default), Timeout(connect=3, read=30))
+        self.assertEqual(Timeout().over(default), default)
+        self.assertEqual(Timeout(total=10).over(default), Timeout(connect=3, read=4.5, total=10))
+        self.assertEqual(
+            Timeout(read=math.inf).over(Timeout(read=5, total=9)),
+            Timeout(read=math.inf, total=9),
+        )
+        # neither side is changed
+        self.assertEqual(default, Timeout(connect=3, read=4.5))
+
+    def test_options_carry_a_timeout(self) -> None:
+        """
+        Test the request option: undecided by default, shown in the
+        repr.
+        """
+        request = Request(URL)
+        self.assertIsNone(RequestOptions.of(request).timeout)
+        RequestOptions(timeout=Timeout(read=30)).apply(request)
+        self.assertEqual(RequestOptions.of(request).timeout, Timeout(read=30))
+        self.assertEqual(
+            repr(RequestOptions.of(request)), "RequestOptions(timeout=Timeout(read=30))"
+        )
+
+    def test_applying_merges_timeouts_part_by_part(self) -> None:
+        """
+        Test options applied one after the other — an operation's, then
+        the caller's: the later timeout replaces the parts it sets and
+        keeps the others, like the options themselves merge field by
+        field.
+        """
+        request = Request(URL)
+        RequestOptions(timeout=Timeout(read=30), retry_safe=True).apply(request)
+        RequestOptions(timeout=Timeout(connect=1)).apply(request)
+        options = RequestOptions.of(request)
+        self.assertEqual(options.timeout, Timeout(connect=1, read=30))
+        self.assertTrue(options.retry_safe)
+
+        RequestOptions(timeout=Timeout(read=5, total=60)).apply(request)
+        self.assertEqual(RequestOptions.of(request).timeout, Timeout(connect=1, read=5, total=60))
+        # options without a timeout leave it alone
+        RequestOptions(cacheable=False).apply(request)
+        self.assertEqual(RequestOptions.of(request).timeout, Timeout(connect=1, read=5, total=60))

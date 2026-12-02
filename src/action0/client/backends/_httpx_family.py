@@ -34,16 +34,26 @@ from ..errors import TimeoutError
 from ..errors import TransportError
 from ..hooks import Hook
 from ..options import BodyMode
+from ..options import Timeout
 from ._body import CHUNK_SIZE
 from ._body import adeliver
 from ._body import body_mode
 from ._body import deliver
 from ._loops import LoopBound
 from ._loops import PerLoop
+from ._timeouts import DEFAULT_TIMEOUT as _DEFAULT_TIMEOUT
+from ._timeouts import NOT_DECIDED
+from ._timeouts import UNSET
+from ._timeouts import Deadline
+from ._timeouts import Unset
+from ._timeouts import backend_timeout
+from ._timeouts import seconds
+from ._timeouts import timeout_for
 
-DEFAULT_TIMEOUT = 30.0
-"""The default number of seconds the library waits (connect, read, write
-and pool acquisition each)."""
+DEFAULT_TIMEOUT = _DEFAULT_TIMEOUT
+"""The timeout of a backend that creates its own client and is not given
+one: 30 seconds to connect, and no silence of the server longer than 30
+seconds."""
 
 ClientT = TypeVar("ClientT")
 """The synchronous client class of the library — ``httpx.Client`` or
@@ -82,6 +92,39 @@ def _request_arguments(request: Request, async_: bool) -> dict[str, Any]:
         else:
             arguments["content"] = request.body.achunks() if async_ else request.body.chunks()
     return arguments
+
+
+def _library_timeout(
+    lib: Any, own: Any, timeout: Timeout, deadline: "Deadline | None" = None
+) -> Any:
+    """
+    A timeout in the library's own form. The library times four waits;
+    two of them have no part of their own in
+    :py:class:`~action0.client.options.Timeout` and follow the nearest
+    one — writing goes by ``read``, waiting for a free connection in the
+    pool by ``connect`` (which is what a single number does in the
+    library, too).
+
+    :param lib: the library module
+    :param own: the timeout a client that was passed in is configured
+                with — it stays in force for every part that is not
+                decided; ``None`` when there is no such client
+    :param timeout: the timeout to express
+    :param deadline: for a total the library cannot keep itself: caps
+                     every wait at the total
+    :return: the library's ``Timeout``
+    """
+
+    def wait(part: "float | None", inherited: str) -> "float | None":
+        limit = getattr(own, inherited, None) if part is None else seconds(part)
+        return limit if deadline is None else deadline.cap(limit)
+
+    return lib.Timeout(
+        connect=wait(timeout.connect, "connect"),
+        read=wait(timeout.read, "read"),
+        write=wait(timeout.read, "write"),
+        pool=wait(timeout.connect, "pool"),
+    )
 
 
 def _convert_response(request: Request, answer: Any, body: "BodyTypes") -> Response:
@@ -166,7 +209,7 @@ class SyncHttpxFamilyBackend(BaseSyncBackend, Generic[ClientT]):
         self,
         client: "ClientT | None" = None,
         *,
-        timeout: "float | None" = DEFAULT_TIMEOUT,
+        timeout: "float | Timeout | None | Unset" = UNSET,
         follow_redirects: bool = True,
         stream: bool = False,
         hooks: Iterable[Hook] = (),
@@ -175,12 +218,21 @@ class SyncHttpxFamilyBackend(BaseSyncBackend, Generic[ClientT]):
         :param client: the library's client to send through — configure
                        connection limits, HTTP/2, proxies etc. there;
                        ``None`` creates (and owns) a default one, closed
-                       again by :py:meth:`close`. The ``timeout`` and
-                       ``follow_redirects`` arguments only apply to the
+                       again by :py:meth:`close`. The
+                       ``follow_redirects`` argument only applies to the
                        created client.
-        :param timeout: the seconds the library waits (for connect, read,
-                        write and pool acquisition each); ``None`` waits
-                        forever
+        :param timeout: how long a request may take — a
+                        :py:class:`~action0.client.options.Timeout`; a
+                        number of seconds, which limits the connect and
+                        every silence of the server; or ``None`` for no
+                        limit. Not given, a created client gets 30
+                        seconds for both, and a client that was passed
+                        in keeps its own timeouts. A request's own
+                        :py:attr:`~action0.client.options.RequestOptions.timeout`
+                        is laid over it. A ``total`` is kept by capping
+                        the waits and checking the clock between the
+                        pieces of the body (the library has no total),
+                        so it can be overrun by one read wait
         :param follow_redirects: whether 3xx responses are followed
         :param stream: whether response bodies are streamed by default
                        (``send`` then returns at headers arrival); a
@@ -198,10 +250,21 @@ class SyncHttpxFamilyBackend(BaseSyncBackend, Generic[ClientT]):
             _refuse_foreign_client(self, lib, lib.Client, client)
         # Any: the client class is a type parameter, so its methods are
         # not known here; ``client`` returns it precisely typed
+        self._timeout = backend_timeout(timeout, own_client=client is None)
         self._client: Any = (
             client
             if client is not None
-            else lib.Client(timeout=timeout, follow_redirects=follow_redirects)
+            else lib.Client(
+                timeout=_library_timeout(lib, None, self._timeout),
+                follow_redirects=follow_redirects,
+            )
+        )
+        # What the client times by itself: the backend's timeout if the
+        # backend made the client, the client's own settings if nothing
+        # was decided on top of them. A request with exactly this timeout
+        # needs no timeout argument of its own.
+        self._configured: "Timeout | None" = (
+            self._timeout if client is None or self._timeout is NOT_DECIDED else None
         )
         self._stream = stream
 
@@ -222,13 +285,42 @@ class SyncHttpxFamilyBackend(BaseSyncBackend, Generic[ClientT]):
         arguments = _request_arguments(request, async_=False)
         mode = body_mode(request, self._stream)
         client = self._client
-        if mode is BodyMode.PRELOAD:
+        timeout = timeout_for(request, self._timeout)
+        deadline = Deadline(timeout.total, request)
+        if timeout is not self._configured or deadline.active:
+            arguments["timeout"] = _library_timeout(self._lib, client.timeout, timeout, deadline)
+        if mode is BodyMode.PRELOAD and not deadline.active:
             answer = client.request(**arguments)
             return _convert_response(request, answer, answer.content)
         answer = client.send(client.build_request(**arguments), stream=True)
-        body = deliver(
-            request, mode, answer.iter_bytes(CHUNK_SIZE), answer.close, self.translate_error
-        )
+        if deadline.active:
+            try:
+                deadline.check()  # connect and the wait for the headers, together
+            except BaseException:
+                answer.close()
+                raise
+        body: BodyTypes
+        if mode is BodyMode.PRELOAD:
+            # With a total to keep, also a preloaded body is read here,
+            # with an eye on the clock after every piece — in the pieces
+            # the body arrives in (iter_bytes() without a size): a full
+            # chunk of a slowly arriving body would come 64 KiB late.
+            body = deadline.preload(answer.iter_bytes(), answer.close)
+        elif mode is BodyMode.SPOOL:
+            # the body is read inside send(): the total covers it
+            body = deliver(
+                request,
+                mode,
+                deadline.watch(answer.iter_bytes())
+                if deadline.active
+                else answer.iter_bytes(CHUNK_SIZE),
+                answer.close,
+                self.translate_error,
+            )
+        else:
+            body = deliver(
+                request, mode, answer.iter_bytes(CHUNK_SIZE), answer.close, self.translate_error
+            )
         return _convert_response(request, answer, body)
 
     def translate_error(self, error: Exception, request: Request) -> BaseException:
@@ -288,7 +380,7 @@ class AsyncHttpxFamilyBackend(BaseAsyncBackend, Generic[AsyncClientT]):
         client: "AsyncClientT | None" = None,
         *,
         client_factory: "Callable[[], AsyncClientT] | None" = None,
-        timeout: "float | None" = DEFAULT_TIMEOUT,
+        timeout: "float | Timeout | None | Unset" = UNSET,
         follow_redirects: bool = True,
         stream: bool = False,
         hooks: Iterable[Hook] = (),
@@ -307,10 +399,18 @@ class AsyncHttpxFamilyBackend(BaseAsyncBackend, Generic[AsyncClientT]):
                                HTTP/2, proxies etc. for a backend that is
                                shared between event loops. Cannot be
                                combined with ``client``.
-        :param timeout: the seconds the library waits (for connect, read,
-                        write and pool acquisition each); ``None`` waits
-                        forever. Applies to the default clients only —
-                        not with ``client`` or ``client_factory``.
+        :param timeout: how long a request may take — a
+                        :py:class:`~action0.client.options.Timeout`; a
+                        number of seconds, which limits the connect and
+                        every silence of the server; or ``None`` for no
+                        limit. Not given, the clients the backend
+                        creates get 30 seconds for both, and clients
+                        that were passed in or come from
+                        ``client_factory`` keep their own timeouts. A
+                        request's own
+                        :py:attr:`~action0.client.options.RequestOptions.timeout`
+                        is laid over it. A ``total`` is exact here: a
+                        timer of the event loop ends the send
         :param follow_redirects: whether 3xx responses are followed;
                                  applies to the default clients only
         :param stream: whether response bodies are streamed by default
@@ -327,6 +427,12 @@ class AsyncHttpxFamilyBackend(BaseAsyncBackend, Generic[AsyncClientT]):
         lib = self._lib
         if client is not None and client_factory is not None:
             raise TypeError("pass either client or client_factory, not both")
+        creates_clients = client is None and client_factory is None
+        self._timeout = backend_timeout(timeout, own_client=creates_clients)
+        # what the clients time by themselves, see the sync backend
+        self._configured: "Timeout | None" = (
+            self._timeout if creates_clients or self._timeout is NOT_DECIDED else None
+        )
         self._stream = stream
         # Any: the client class is a type parameter, so its methods are
         # not known here; current_client() returns it precisely typed
@@ -343,7 +449,10 @@ class AsyncHttpxFamilyBackend(BaseAsyncBackend, Generic[AsyncClientT]):
         else:
 
             def default_client() -> Any:
-                return lib.AsyncClient(timeout=timeout, follow_redirects=follow_redirects)
+                return lib.AsyncClient(
+                    timeout=_library_timeout(lib, None, self._timeout),
+                    follow_redirects=follow_redirects,
+                )
 
             self._clients = PerLoop(client_factory or default_client, _aclose_client)
 
@@ -376,10 +485,59 @@ class AsyncHttpxFamilyBackend(BaseAsyncBackend, Generic[AsyncClientT]):
         client: Any = await self.current_client()
         arguments = _request_arguments(request, async_=True)
         mode = body_mode(request, self._stream)
+        timeout = timeout_for(request, self._timeout)
+        if timeout is not self._configured:
+            arguments["timeout"] = _library_timeout(self._lib, client.timeout, timeout)
+        total = seconds(timeout.total)
+        if total is None:
+            return await self._received(request, await self._open(client, arguments, mode), mode)
+
+        # The library has no total timeout; the event loop does. anyio is
+        # what the library itself runs on, on asyncio and on trio alike.
+        import anyio
+
+        answer: Any = None
+        with anyio.move_on_after(total) as scope:
+            answer = await self._open(client, arguments, mode)
+            if mode is not BodyMode.STREAM:
+                # the body is read inside send(): the total covers it
+                return await self._received(request, answer, mode)
+        if scope.cancelled_caught:
+            raise TimeoutError(
+                f"the request took longer than its total timeout of {total:g} s",
+                request=request,
+            )
+        # a streamed body is read after send() has returned, at the pace
+        # of its reader: the read timeout limits it, the total does not
+        return await self._received(request, answer, mode)
+
+    @staticmethod
+    async def _open(client: Any, arguments: "dict[str, Any]", mode: BodyMode) -> Any:
+        """
+        Send the request and wait for the response to begin.
+
+        :param client: the library's client
+        :param arguments: the keyword arguments describing the request
+        :param mode: the body mode of the request
+        :return: the library's response — complete for a preloaded body,
+                 with the body still to be read otherwise
+        """
         if mode is BodyMode.PRELOAD:
-            answer = await client.request(**arguments)
+            return await client.request(**arguments)
+        return await client.send(client.build_request(**arguments), stream=True)
+
+    async def _received(self, request: Request, answer: Any, mode: BodyMode) -> Response:
+        """
+        Turn the library's response into ours, reading or wrapping the
+        body as the mode asks.
+
+        :param request: the request that was sent
+        :param answer: the library's response
+        :param mode: the body mode of the request
+        :return: the response
+        """
+        if mode is BodyMode.PRELOAD:
             return _convert_response(request, answer, answer.content)
-        answer = await client.send(client.build_request(**arguments), stream=True)
         body = await adeliver(
             request, mode, answer.aiter_bytes(CHUNK_SIZE), answer.aclose, self.translate_error
         )

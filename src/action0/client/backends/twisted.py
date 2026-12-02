@@ -43,20 +43,28 @@ from action0.req.body import SpooledBody
 from ..backend import BaseDeferredBackend
 from ..errors import TimeoutError
 from ..errors import TransportError
+from ..flow import DeferredRunner
 from ..hooks import Hook
 from ..options import BodyMode
+from ..options import RequestOptions
+from ..options import Timeout
 from ._body import body_mode
 from ._body import new_spool
 from ._body import spool_memory
+from ._timeouts import UNSET
+from ._timeouts import Unset
+from ._timeouts import seconds
 
 if TYPE_CHECKING:
     from twisted.internet.defer import Deferred
     from twisted.internet.task import CooperativeTask
     from twisted.python.failure import Failure
 
-DEFAULT_TIMEOUT = 30.0
-"""The default total number of seconds from sending until the response
-body finished arriving."""
+DEFAULT_TIMEOUT = Timeout(total=30.0)
+"""The timeout of a backend that is not given one: 30 seconds from
+sending until the response has arrived, body included. (A total, unlike
+the other backends' default: this backend cannot time a silence of the
+server yet.)"""
 
 
 @implementer(IBodyProducer)
@@ -351,6 +359,20 @@ def _twisted_headers(request: Request) -> TwistedHeaders:
     return headers
 
 
+def _refuse_read(timeout: Timeout) -> None:
+    """
+    :param timeout: a timeout for this backend or for one of its requests
+    :raises ValueError: if it limits how long the server may be silent —
+                        which this backend cannot enforce
+    """
+    if seconds(timeout.read) is not None:
+        raise ValueError(
+            "TwistedBackend cannot enforce a read timeout yet (the longest silence of"
+            " the server): use Timeout(total=...), the time until the whole response"
+            " has arrived"
+        )
+
+
 class TwistedBackend(BaseDeferredBackend):
     """
     A Twisted backend: :py:meth:`~action0.client.backend.BaseDeferredBackend.send`
@@ -389,7 +411,7 @@ class TwistedBackend(BaseDeferredBackend):
         agent: Any = None,
         *,
         reactor: Any = None,
-        timeout: float | None = DEFAULT_TIMEOUT,
+        timeout: float | Timeout | None | Unset = UNSET,
         follow_redirects: bool = True,
         hooks: Iterable[Hook] = (),
     ) -> None:
@@ -404,8 +426,24 @@ class TwistedBackend(BaseDeferredBackend):
         :param reactor: the reactor for the created agent and the timeout
                         clock; ``None`` uses the global reactor (imported
                         lazily here, not at module import time)
-        :param timeout: the total seconds from sending until the response
-                        body finished arriving; ``None`` waits forever
+        :param timeout: how long a request may take — a
+                        :py:class:`~action0.client.options.Timeout`, or
+                        ``None`` for no limit. A number of seconds is a
+                        ``total`` here (on the other backends it limits
+                        the connect and every silence): the time from
+                        sending until the response has arrived, body
+                        included. The default is a total of 30 seconds.
+                        This backend cannot time a silence of the
+                        server yet — a ``read`` timeout is refused, here
+                        and for a request — and a ``connect`` timeout
+                        belongs to the agent: it is used for the agent
+                        created here and cannot be changed per request.
+                        A request's own
+                        :py:attr:`~action0.client.options.RequestOptions.timeout`
+                        may set another ``total``
+        :raises ValueError: if the timeout has a ``read`` part, or a
+                            ``connect`` part together with an agent that
+                            was passed in
         :param follow_redirects: whether 3xx responses are followed
         :param hooks: the instrumentation hooks to run around every send
         """
@@ -417,14 +455,29 @@ class TwistedBackend(BaseDeferredBackend):
 
             reactor = global_reactor
         self._clock = reactor
+        if timeout is UNSET:
+            default = DEFAULT_TIMEOUT
+        elif timeout is None:
+            default = Timeout()
+        elif isinstance(timeout, Timeout):
+            default = timeout
+        else:
+            default = Timeout(total=timeout)
+        _refuse_read(default)
+        connect = seconds(default.connect)
+        if agent is not None and connect is not None:
+            raise ValueError(
+                "TwistedBackend cannot apply a connect timeout to an agent that was passed"
+                " in: give it to the agent (Agent(reactor, connectTimeout=...))"
+            )
+        self._timeout = default
         if agent is None:
-            agent = Agent(reactor)  # type: ignore[no-untyped-call]
+            agent = Agent(reactor, connectTimeout=connect)  # type: ignore[no-untyped-call]
             if follow_redirects:
                 # ty ignore: it cannot see that @implementer(IAgent) classes
                 # provide the zope interface
                 agent = RedirectAgent(agent)  # ty: ignore[invalid-argument-type]
         self._agent = agent
-        self._timeout = timeout
 
     def _send(self, request: Request) -> Deferred[Response]:
         """
@@ -437,6 +490,19 @@ class TwistedBackend(BaseDeferredBackend):
         mode = body_mode(request, False)
         if mode is BodyMode.STREAM:
             self._refuse_stream()
+        timeout = self._timeout
+        own = RequestOptions.of(request).timeout
+        if own is not None:
+            # what the request asks for must be something this backend
+            # can do — refused before anything is sent, not ignored
+            _refuse_read(own)
+            if own.connect is not None and own.connect != timeout.connect:
+                raise ValueError(
+                    "TwistedBackend cannot change the connect timeout per request: it"
+                    " belongs to the agent (TwistedBackend(timeout=Timeout(connect=...)))"
+                )
+            timeout = own.over(timeout)
+        total = seconds(timeout.total)
         body = request.body_producer()
         producer = _RequestBodyProducer(body) if body is not None else None
         deferred = self._agent.request(
@@ -449,9 +515,16 @@ class TwistedBackend(BaseDeferredBackend):
             producer,  # ty: ignore[invalid-argument-type]
         )
         result: Deferred[Response] = deferred.addCallback(self._read_body, request, mode)
-        if self._timeout is not None:
-            result.addTimeout(self._timeout, self._clock)
+        if total is not None:
+            result.addTimeout(total, self._clock)
         return result
+
+    @property
+    def runner(self) -> DeferredRunner:
+        """How this backend runs portable multi-request code (see
+        :py:mod:`action0.client.flow`): as a coroutine wrapped in a
+        Deferred, waiting on this backend's reactor."""
+        return DeferredRunner(self.send, self._clock)
 
     #: read by the mock router, so that a mocked send refuses a streamed
     #: body exactly like a real one

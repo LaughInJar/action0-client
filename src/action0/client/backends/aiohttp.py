@@ -21,15 +21,58 @@ from ..errors import TimeoutError
 from ..errors import TransportError
 from ..hooks import Hook
 from ..options import BodyMode
+from ..options import Timeout
 from ._body import CHUNK_SIZE
 from ._body import adeliver
 from ._body import body_mode
 from ._loops import LoopBound
 from ._loops import PerLoop
+from ._timeouts import DEFAULT_TIMEOUT as _DEFAULT_TIMEOUT
+from ._timeouts import NOT_DECIDED
+from ._timeouts import UNSET
+from ._timeouts import Unset
+from ._timeouts import backend_timeout
+from ._timeouts import seconds
+from ._timeouts import timeout_for
 
-DEFAULT_TIMEOUT = 30.0
-"""The default total number of seconds from sending until the response
-body finished arriving (aiohttp's ``ClientTimeout(total=...)``)."""
+DEFAULT_TIMEOUT = _DEFAULT_TIMEOUT
+"""The timeout of a backend that creates its own sessions and is not
+given one: 30 seconds to connect, and no silence of the server longer
+than 30 seconds."""
+
+
+def _library_timeout(
+    own: "aiohttp.ClientTimeout | None", timeout: Timeout, *, with_total: bool
+) -> aiohttp.ClientTimeout:
+    """
+    A timeout in aiohttp's own form: ``sock_connect`` for the connect
+    part, ``sock_read`` for the read part, ``total`` for the total.
+
+    :param own: the timeout a session that was passed in is configured
+                with — it stays in force for every part that is not
+                decided (and for what has no part here: the wait for a
+                free connection in the pool); ``None`` when there is no
+                such session
+    :param timeout: the timeout to express
+    :param with_total: whether aiohttp keeps the total. Not for a
+                       streamed body: aiohttp's total runs for as long
+                       as the body is being read, ours ends when
+                       ``send()`` returns
+    :return: the ``ClientTimeout``
+    """
+
+    def wait(part: "float | None", inherited: str) -> "float | None":
+        return getattr(own, inherited, None) if part is None else seconds(part)
+
+    parts: "dict[str, Any]" = {
+        "total": wait(timeout.total, "total") if with_total else None,
+        "connect": getattr(own, "connect", None),
+        "sock_connect": wait(timeout.connect, "sock_connect"),
+        "sock_read": wait(timeout.read, "sock_read"),
+    }
+    if own is not None and hasattr(own, "ceil_threshold"):
+        parts["ceil_threshold"] = own.ceil_threshold
+    return aiohttp.ClientTimeout(**parts)
 
 
 class AiohttpBackend(BaseAsyncBackend):
@@ -78,7 +121,7 @@ class AiohttpBackend(BaseAsyncBackend):
         session: "aiohttp.ClientSession | None" = None,
         *,
         session_factory: "Callable[[], aiohttp.ClientSession] | None" = None,
-        timeout: "float | None" = DEFAULT_TIMEOUT,
+        timeout: "float | Timeout | None | Unset" = UNSET,
         follow_redirects: bool = True,
         stream: bool = False,
         hooks: Iterable[Hook] = (),
@@ -96,14 +139,19 @@ class AiohttpBackend(BaseAsyncBackend):
                                 proxies, cookie jars etc. for a backend
                                 that is shared between event loops.
                                 Cannot be combined with ``session``.
-        :param timeout: the total seconds from sending until the response
-                        body finished arriving; ``None`` waits forever.
-                        Applies to the default sessions only — not with
-                        ``session`` or ``session_factory``.
-                        NOTE: for a streamed body this budget spans the
-                        body consumption too — for long-lived streams pass
-                        a session with a tailored ``ClientTimeout`` (e.g.
-                        ``sock_read`` instead of ``total``)
+        :param timeout: how long a request may take — a
+                        :py:class:`~action0.client.options.Timeout`; a
+                        number of seconds, which limits the connect and
+                        every silence of the server; or ``None`` for no
+                        limit. Not given, the sessions the backend
+                        creates get 30 seconds for both, and sessions
+                        that were passed in or come from
+                        ``session_factory`` keep their own timeouts. A
+                        request's own
+                        :py:attr:`~action0.client.options.RequestOptions.timeout`
+                        is laid over it. A ``total`` ends when ``send``
+                        returns: a streamed body, read afterwards, is
+                        limited by ``read`` only
         :param follow_redirects: whether 3xx responses are followed
         :param stream: whether response bodies are streamed by default
                        (``send`` then returns at headers arrival); a
@@ -117,6 +165,15 @@ class AiohttpBackend(BaseAsyncBackend):
         super().__init__(hooks)
         if session is not None and session_factory is not None:
             raise TypeError("pass either session or session_factory, not both")
+        creates_sessions = session is None and session_factory is None
+        self._timeout = backend_timeout(timeout, own_client=creates_sessions)
+        # What the sessions time by themselves: the backend's timeout if
+        # the backend makes the sessions, their own settings if nothing
+        # was decided on top of them. A request with exactly this timeout
+        # needs no timeout argument of its own.
+        self._configured: "Timeout | None" = (
+            self._timeout if creates_sessions or self._timeout is NOT_DECIDED else None
+        )
         self._follow_redirects = follow_redirects
         self._stream = stream
         self._session = session
@@ -130,7 +187,9 @@ class AiohttpBackend(BaseAsyncBackend):
         else:
 
             def default_session() -> aiohttp.ClientSession:
-                return aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=timeout))
+                return aiohttp.ClientSession(
+                    timeout=_library_timeout(None, self._timeout, with_total=True)
+                )
 
             self._sessions = PerLoop(session_factory or default_session, _close_session)
 
@@ -166,14 +225,40 @@ class AiohttpBackend(BaseAsyncBackend):
 
         mode = body_mode(request, self._stream)
         session = await self.current_session()
-        answer = await session.request(
+        timeout = timeout_for(request, self._timeout)
+        # A streamed body is read after send() has returned, at the pace
+        # of its reader: the total ends with the headers, and is kept
+        # here — aiohttp's own total would keep running while the body is
+        # read and cut a long download off.
+        until_headers = seconds(timeout.total) if mode is BodyMode.STREAM else None
+        arguments: "dict[str, Any]" = {}
+        if timeout is not self._configured or until_headers is not None:
+            arguments["timeout"] = _library_timeout(
+                session.timeout, timeout, with_total=mode is not BodyMode.STREAM
+            )
+        sending = session.request(
             request.method,
             request.url.as_str(),
             # a list of pairs keeps multiple lines per field intact
             headers=request.headers.as_lines(),
             data=body,
             allow_redirects=self._follow_redirects,
+            **arguments,
         )
+        if until_headers is None:
+            answer = await sending
+        else:
+            waiting = asyncio.timeout(until_headers)
+            try:
+                async with waiting:
+                    answer = await sending
+            except asyncio.TimeoutError:
+                if waiting.expired():
+                    raise TimeoutError(
+                        f"the request took longer than its total timeout of {until_headers:g} s",
+                        request=request,
+                    ) from None
+                raise  # one of aiohttp's own timeouts
         content: BodyTypes
         if mode is BodyMode.PRELOAD:
             try:

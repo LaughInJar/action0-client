@@ -33,7 +33,11 @@ for the httpx2 fork, see below),
 also takes a `retries=` policy) and
 {py:class}`~action0.client.backends.twisted.TwistedBackend`
 (`twisted.web.client.Agent`, plus a `reactor=` for the timeout clock).
-All of them accept `timeout=`, `follow_redirects=` and `hooks=`.
+All of them accept `timeout=`, `follow_redirects=` and `hooks=`. A
+`timeout` is a number of seconds — for connecting, and for the longest
+silence of the server — or a {py:class}`~action0.client.options.Timeout`
+with the parts spelled out; requests and operations can set their own.
+See {doc}`timeouts`.
 
 A few things the backends even out between the libraries, so that a
 request behaves the same whichever one sends it:

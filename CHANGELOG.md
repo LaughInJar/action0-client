@@ -8,6 +8,22 @@ numbers follow [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- Timeouts per request and per operation: `Timeout(connect=, read=,
+  total=)` and the `timeout` field of `RequestOptions`. The three parts
+  mean the same on every backend — `connect` the connection, `read` the
+  longest silence of the server, `total` the whole of `send()` — and
+  are laid over the backend's timeout part by part, so an operation
+  with `Timeout(read=30)` keeps the backend's connect timeout. One
+  backend now serves calls with different timeouts.
+  - Where an HTTP library lacks a part, the backend supplies it: a
+    `total` on requests, httpx (sync), urllib3 and urllib (kept by
+    capping the waits and checking the clock between the pieces of the
+    body, so it can be overrun by one read wait) and on async httpx (a
+    timer of the event loop, exact); separate connect and read timeouts
+    on urllib.
+  - `TwistedBackend` takes a `total` per request. It cannot time a
+    silence of the server yet: a `read` timeout is refused with a
+    `ValueError`, and `connect` belongs to the agent.
 - Authentication as backend wrappers: `AuthSyncBackend`,
   `AuthAsyncBackend` and `AuthDeferredBackend` authenticate every
   attempt of a request — inside a retrying backend, each retry is signed
@@ -63,6 +79,28 @@ numbers follow [Semantic Versioning](https://semver.org/).
 
 ### Changed
 
+- A backend's `timeout=<number>` means the same everywhere now: that
+  many seconds to connect, and no silence of the server longer than
+  that (`Timeout(connect=n, read=n)`). On `AiohttpBackend` and
+  `Urllib3Backend` it was a total until now — a request there is no
+  longer ended after 30 seconds overall, only after 30 seconds of
+  silence. `timeout=Timeout(total=30)` asks for the old limit. On
+  `TwistedBackend` a number stays a total, the one exception.
+- A total no longer runs while a streamed body is read: it ends when
+  `send()` returns with the headers, and the body is guarded by the
+  `read` part. On `AiohttpBackend` the total used to span the reading
+  and cut long downloads off.
+- A total on `Urllib3Backend` is a deadline now. urllib3's own `total`,
+  which the backend used before, is a budget for the single waits: a
+  slowly trickling response passed it.
+- A backend given a client of its library (`httpx.Client`,
+  `aiohttp.ClientSession`, or a factory) and an explicit `timeout=` now
+  applies that timeout to its requests; it used to be ignored. Without
+  the argument the client keeps its own timeout settings, as before.
+- `DEFAULT_TIMEOUT` in the backend modules is a `Timeout` (it was the
+  number 30.0).
+- On `RequestsBackend`, a read timeout while a body is being read is a
+  `TimeoutError` now; it surfaced as a plain `TransportError`.
 - Building the request for an operation is about a fifth faster
   (`Operation.as_request`: 11.6 to 9.2 µs for a GET with two query
   parameters). The URL is copied once per request instead of twice, a

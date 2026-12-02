@@ -4,7 +4,8 @@ Everything public is importable from the package root:
 
 ```python
 from action0.client import Client, APIClient
-from action0.client import Operation, JsonOperation, RequestOptions, reserved_field_names
+from action0.client import Operation, JsonOperation, reserved_field_names
+from action0.client import RequestOptions, BodyMode, Timeout
 from action0.client import body, header, json_body, json_field, path_param, query
 from action0.client import Backend, SyncBackend, AsyncBackend, DeferredBackend, FuturesBackend
 from action0.client import BackendT_co, SendResultT_co

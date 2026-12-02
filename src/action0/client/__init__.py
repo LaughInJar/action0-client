@@ -75,6 +75,7 @@ from .operation import Operation
 from .operation import reserved_field_names
 from .options import BodyMode
 from .options import RequestOptions
+from .options import Timeout
 from .retry import RetryingAsyncBackend
 from .retry import RetryingDeferredBackend
 from .retry import RetryingSyncBackend
@@ -135,6 +136,7 @@ __all__ = [
     "SyncBackend",
     "SyncBackendWrapper",
     "SyncRunner",
+    "Timeout",
     "TimeoutError",
     "Token",
     "TokenAuth",
