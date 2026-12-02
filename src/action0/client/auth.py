@@ -93,6 +93,7 @@ from .backends._loops import PerLoop
 from .errors import APIError
 from .options import RequestOptions
 from .retry import _can_be_sent_again
+from .retry import _discard_deferred
 from .wrapper import AsyncBackendWrapper
 from .wrapper import DeferredBackendWrapper
 from .wrapper import SyncBackendWrapper
@@ -1119,7 +1120,7 @@ class AuthDeferredBackend(DeferredBackendWrapper):
                 if tokens.final(request, response, held, resent):
                     return response
                 # thrown away: release its connection before sending again
-                response.close()
+                _discard_deferred(response)
                 return self._attempt(request, tokens, resent=True)
 
             return cast("Deferred[Response]", self._inner.send(request).addCallback(answered))

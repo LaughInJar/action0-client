@@ -1291,6 +1291,39 @@ class AuthDeferredBackendTestCase(unittest.TestCase):
         self.backend.flush()
         return sent
 
+    def test_a_rejected_streamed_response_is_closed_before_the_resend(self) -> None:
+        """
+        Test a response that rejects the token and has a streamed body
+        as the Twisted backend hands it out — an async one, which a
+        plain ``close()`` refuses: it is closed with its ``aclose``, and
+        the request is sent again with a new token.
+        """
+        from collections.abc import AsyncIterator
+
+        from action0.client.testing import DeferredStubBackend
+        from action0.req import AsyncIterableBody
+
+        closed: list[bool] = []
+
+        async def chunks() -> AsyncIterator[bytes]:
+            yield b"unauthorized"
+
+        async def release() -> None:
+            closed.append(True)
+
+        inner = DeferredStubBackend(
+            Response(200, body='{"access_token": "first"}'),
+            Response(401, body=AsyncIterableBody(chunks(), aclose=release)),
+            Response(200, body='{"access_token": "second"}'),
+            Response(204),
+        )
+        wrapper = AuthDeferredBackend(inner, credentials())
+        response = deferred_result(Client(wrapper).send(Request(f"{BASE_URL}/ping")))
+        self.assertEqual(response.status, 204)
+        self.assertEqual(closed, [True])
+        assert response.request is not None
+        self.assertEqual(response.request.headers["Authorization"], "Bearer second")
+
     def test_concurrent_senders_share_one_token_request(self) -> None:
         """
         Test that senders needing a token at once are all called back

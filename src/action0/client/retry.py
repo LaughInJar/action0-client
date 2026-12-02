@@ -377,6 +377,25 @@ def _discard(response: Response) -> None:
         response.close()
 
 
+def _discard_deferred(response: Response) -> None:
+    """
+    :py:func:`_discard` for the Twisted wrappers. A streamed body is an
+    asynchronous one there, and such a body refuses a plain ``close()``:
+    it can only be closed by awaiting. So that is handed to Twisted —
+    for the Twisted backend's own bodies the closing is done before this
+    returns (it drops the connection, there is nothing to wait for).
+
+    :param response: the rejected response
+    """
+    try:
+        response.close()
+    except Exception:
+        from twisted.internet.defer import ensureDeferred
+
+        # an error while closing must not replace the retry
+        ensureDeferred(response.aclose()).addErrback(lambda failure: None)
+
+
 class RetryingSyncBackend(SyncBackendWrapper):
     """
     A retrying wrapper around a synchronous backend — itself a
@@ -626,7 +645,7 @@ class RetryingDeferredBackend(DeferredBackendWrapper):
                 request, response, attempt
             ) and not _retryable_parse_error(policy, request, response, attempt):
                 return response
-            _discard(response)
+            _discard_deferred(response)
             return wait_and_repeat(response)
 
         def on_failure(failure: "Failure") -> "Failure | Deferred[Response]":

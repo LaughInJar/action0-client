@@ -1301,14 +1301,17 @@ class MockRouter:
             return passing.addCallback(record)
         try:
             mode = self._mode(backend, request)
-            if mode is BodyMode.STREAM and not getattr(backend, "_can_stream", True):
-                # the same refusal the backend itself would give
-                backend._refuse_stream()
             if inspect.isawaitable(answer):
                 assert route is not None
                 answer = route._or_fixed(_run_to_completion(answer))
             response = self._prepared(answer, request)
-            response.body = _in_mode(mode, request, response)
+            if mode is BodyMode.STREAM:
+                # a streamed body is read in a coroutine there, as from
+                # the real backend: an async producer. (Making one does
+                # not wait for anything.)
+                response.body = _run_to_completion(_ain_mode(mode, request, response))
+            else:
+                response.body = _in_mode(mode, request, response)
         except BaseException as error:
             self._record(route, request, exception=error)
             raise

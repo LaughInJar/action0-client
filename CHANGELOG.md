@@ -21,9 +21,22 @@ numbers follow [Semantic Versioning](https://semver.org/).
     body, so it can be overrun by one read wait) and on async httpx (a
     timer of the event loop, exact); separate connect and read timeouts
     on urllib.
-  - `TwistedBackend` takes a `total` per request. It cannot time a
-    silence of the server yet: a `read` timeout is refused with a
-    `ValueError`, and `connect` belongs to the agent.
+  - On `TwistedBackend` the `read` timeout is kept by the backend, as
+    Twisted has none: while the response headers are awaited and
+    between the pieces of the body. `connect` belongs to the agent
+    there — it is given to the agent the backend creates and cannot be
+    changed per request.
+- Streamed response bodies on `TwistedBackend`: a request asking for
+  `BodyMode.STREAM` (or a backend made with the new `stream=True`) gets
+  its response when the headers have arrived, with the body as an
+  `AsyncIterableBody` to read with `async for` in a coroutine that
+  Twisted runs. A consumer that is behind makes the connection wait
+  instead of the body pile up in memory (`TwistedBackend.stream_buffer`,
+  256 KiB), and `await response.aclose()` on a body that was not read
+  to its end drops the connection. Such a request failed with a
+  `ValueError` until now. The mock router and `DeferredStubBackend`
+  hand a streamed body to Twisted code the same way now, as an
+  `AsyncIterableBody` (it was an `IterableBody`).
 - Authentication as backend wrappers: `AuthSyncBackend`,
   `AuthAsyncBackend` and `AuthDeferredBackend` authenticate every
   attempt of a request — inside a retrying backend, each retry is signed
@@ -97,8 +110,12 @@ numbers follow [Semantic Versioning](https://semver.org/).
   that (`Timeout(connect=n, read=n)`). On `AiohttpBackend` and
   `Urllib3Backend` it was a total until now — a request there is no
   longer ended after 30 seconds overall, only after 30 seconds of
-  silence. `timeout=Timeout(total=30)` asks for the old limit. On
-  `TwistedBackend` a number stays a total, the one exception.
+  silence. `timeout=Timeout(total=30)` asks for the old limit.
+  - The same on `TwistedBackend`, where the number (and the default of
+    30 seconds) was a total as well. The agent the backend creates now
+    gets a connect timeout of 30 seconds by default; it had none. With
+    an agent that is passed in, the number limits the silence only:
+    connecting is timed as that agent was told.
 - A total no longer runs while a streamed body is read: it ends when
   `send()` returns with the headers, and the body is guarded by the
   `read` part. On `AiohttpBackend` the total used to span the reading
@@ -131,6 +148,13 @@ numbers follow [Semantic Versioning](https://semver.org/).
   had a `Content-Length` header of its own and a body from an iterable:
   requests announced chunked transfer encoding next to the header and
   then sent the body unchunked. The body is sent with that length now.
+- `RetryingDeferredBackend` and `AuthDeferredBackend` close a response
+  they throw away also when its body is an asynchronous one; the auth
+  wrapper failed with a `RuntimeError` there instead of sending again.
+- On `TwistedBackend`, a timeout that ended while a response body was
+  being read failed the send but left the download running to its end:
+  the body transport Twisted hands out cannot abort, so the connection
+  was never closed. It is closed now, for preloaded and spooled bodies.
 - `AiohttpBackend` failed with aiohttp's `ValueError` ("chunked can not
   be set if "Transfer-Encoding: chunked" header is set") for a request
   with that header and a producer body. It is sent chunked now.

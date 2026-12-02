@@ -94,7 +94,7 @@ timeout then replaces just the parts it sets. (A `requests.Session` and
 a urllib opener have no timeout settings of their own, and for a
 `urllib3.PoolManager` the backend's timeout takes the place of the
 pool's: there, the 30-second default applies to passed-in clients as
-well.)
+well. A Twisted `Agent` keeps its connect timeout — see below.)
 
 ## Streamed bodies
 
@@ -142,7 +142,7 @@ backend supplies it:
 | requests | library | library | by the backend, see below |
 | urllib3 | library | library | by the backend, see below |
 | urllib | by the backend | by the backend | by the backend, see below |
-| Twisted | on the agent only | **not available** | library |
+| Twisted | on the agent, not per request | by the backend | library |
 
 **A total on the synchronous backends.** A blocking read cannot be
 interrupted from outside, so the backend caps the connect and read
@@ -163,17 +163,23 @@ waiting for a free connection in the pool follows `connect`.
 **aiohttp**: `connect` is the socket connect. Waiting for a free
 connection in the pool is not limited by it (a `total` is).
 
-**Twisted** is the exception:
+**Twisted**: `read` and `total` work as everywhere, per request too.
+The connection is the agent's business, which shows in two places:
 
-- A number is a **total** there (and the default is a total of 30
-  seconds), because the backend cannot time a silence of the server
-  yet.
-- A `read` timeout is refused with a `ValueError` — for the backend
-  when it is created, for a request before anything is sent — instead
-  of being ignored.
-- `connect` belongs to the agent: `TwistedBackend(timeout=Timeout(connect=3,
-  total=30))` creates its agent with it; it cannot be changed per
-  request, and for an agent you pass in you set it there.
+- `connect` belongs to the agent. `TwistedBackend(timeout=Timeout(connect=3,
+  read=4.5))` creates its agent with it; it cannot be changed per
+  request. For an agent you pass in you set it there
+  (`Agent(reactor, connectTimeout=3)`): a number as the backend's
+  `timeout`, and the default, then limit the silence only, and a
+  `Timeout` with a `connect` part is refused with a `ValueError`.
+- Twisted does not tell the backend when a connection stands. For a
+  request without a body, the wait for the response therefore begins
+  with the send, and the connect timeout of the backend's own agent is
+  added to it — a slow connection is never taken for a silent server,
+  but a silent server is noticed up to `connect` seconds later than
+  `read` says. (With a body the wait begins exactly when the body has
+  been written.) When the agent follows redirects, that one wait spans
+  all of them.
 
 ## Errors
 

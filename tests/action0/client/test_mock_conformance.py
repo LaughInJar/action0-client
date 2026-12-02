@@ -11,6 +11,7 @@ import asyncio
 import unittest
 from typing import Any
 
+from twisted.internet.defer import ensureDeferred
 from twisted.internet.task import Clock
 
 from action0.client import APIClient
@@ -39,6 +40,7 @@ from action0.client.testing import MockRouter
 from action0.client.testing import StubBackend
 from action0.client.testing import UnmockedRequestError
 from action0.client.testing import deferred_result
+from action0.req import AsyncIterableBody
 from action0.req import Method
 from action0.req import Request
 from action0.req import Response
@@ -85,10 +87,6 @@ class Conformance(unittest.TestCase):
     """
 
     __test__ = False
-
-    streams = True
-    """Whether the backend can hand out a streamed response body at all
-    (the Twisted backend cannot, and says so — mocked or not)."""
 
     def backend(self, hooks: "list[Hook] | None" = None) -> Any:
         """
@@ -273,9 +271,7 @@ class Conformance(unittest.TestCase):
 
     def test_streamed_body(self) -> None:
         """
-        Test a streamed body, intact and breaking off midway — or, on a
-        backend without a streamed mode, the same refusal a real send
-        gets.
+        Test a streamed body, intact and breaking off midway.
         """
         self.mock.get(f"{API}/feed").respond(chunks=[b"first, ", b"second"])
         self.mock.get(f"{API}/broken").respond(
@@ -283,11 +279,6 @@ class Conformance(unittest.TestCase):
         )
         whole = RequestOptions(body=BodyMode.STREAM).apply(Request(f"{API}/feed"))
         broken = RequestOptions(body=BodyMode.STREAM).apply(Request(f"{API}/broken"))
-
-        if not self.streams:
-            with self.assertRaisesRegex(ValueError, "cannot stream"):
-                self.send(whole)
-            return
 
         self.assertEqual(self.read(self.send(whole)), b"first, second")
         response = self.send(broken)  # status and headers arrive ...
@@ -337,6 +328,19 @@ class DeferredModel(Conformance):
 
     def result(self, sent: Any) -> Any:
         return deferred_result(sent)
+
+    def read(self, response: Response) -> bytes:
+        producer = response.body_producer()
+        if not isinstance(producer, AsyncIterableBody):
+            # bytes and spools: read like anywhere
+            return super().read(response)
+
+        async def main() -> bytes:
+            # a streamed body: read in a coroutine that Twisted runs
+            return b"".join([chunk async for chunk in producer.achunks()])
+
+        read: bytes = deferred_result(ensureDeferred(main()))
+        return read
 
 
 class FuturesModel(Conformance):
@@ -457,7 +461,6 @@ class TwistedConformanceTestCase(DeferredModel):
     """the suite on :py:class:`~action0.client.backends.twisted.TwistedBackend`"""
 
     __test__ = True
-    streams = False
 
     def backend(self, hooks: "list[Hook] | None" = None) -> Any:
         # a clock instead of the global reactor: nothing here needs one

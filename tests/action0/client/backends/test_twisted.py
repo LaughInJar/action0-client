@@ -4,6 +4,7 @@ from typing import Any
 from unittest import mock
 
 from twisted.internet.defer import Deferred
+from twisted.internet.defer import ensureDeferred
 from twisted.internet.defer import fail
 from twisted.internet.defer import succeed
 from twisted.internet.error import ConnectionLost
@@ -34,6 +35,7 @@ from action0.client.testing import deferred_result
 from action0.req import Request
 from action0.req import Response
 from action0.req import SpooledBody
+from action0.req.body import AsyncIterableBody
 from action0.req.body import BytesBody
 from action0.req.body import IterableBody
 
@@ -62,7 +64,7 @@ class FakeTwistedResponse:
         """
         Feed the canned body to the reading protocol, like twisted would.
 
-        :param protocol: the body-collecting protocol (from readBody)
+        :param protocol: the backend's body protocol
         """
         protocol.dataReceived(self._body)
         protocol.connectionLost(Failure(ResponseDone("done")))  # type: ignore[no-untyped-call]
@@ -278,16 +280,36 @@ class SendTestCase(unittest.TestCase):
         with self.assertRaises(TimeoutError):
             deferred_result(deferred)
 
-    def test_a_number_is_a_total_here(self) -> None:
+    def test_a_number_is_connect_and_read(self) -> None:
         """
-        Test the one backend where a plain number is not connect and
-        read: it is the total, as is the default of 30 seconds.
+        Test what a plain number means — as on every backend, the time
+        to connect and the longest silence of the server — and the
+        default of 30 seconds for both.
         """
+        from twisted.internet import reactor
+
+        created = TwistedBackend(reactor=reactor, timeout=5, follow_redirects=False)
+        self.assertEqual(created._timeout, Timeout(connect=5, read=5))
+        default = TwistedBackend(reactor=reactor, follow_redirects=False)
+        self.assertEqual(default._timeout, Timeout(connect=30, read=30))
+        self.assertEqual(twisted_backend.DEFAULT_TIMEOUT, Timeout(connect=30, read=30))
+
+    def test_with_an_agent_passed_in_a_number_is_the_read_timeout(self) -> None:
+        """
+        Test the same with an agent the backend did not create: it
+        cannot make that agent connect any faster, so the number (and
+        the default) limits the silence only — and ``None`` nothing.
+        """
+        import math
+
         backend = self.backend(Deferred(), timeout=5)
-        self.assertEqual(backend._timeout, Timeout(total=5))
+        self.assertEqual(backend._timeout, Timeout(read=5))
         default = TwistedBackend(agent=FakeAgent(Deferred()), reactor=Clock())
-        self.assertEqual(default._timeout, Timeout(total=30))
-        self.assertEqual(twisted_backend.DEFAULT_TIMEOUT, Timeout(total=30))
+        self.assertEqual(default._timeout, Timeout(read=30))
+        unlimited = self.backend(Deferred(), timeout=None)
+        self.assertEqual(
+            unlimited._timeout, Timeout(connect=math.inf, read=math.inf, total=math.inf)
+        )
 
     def test_a_request_sets_its_own_total(self) -> None:
         """
@@ -303,7 +325,7 @@ class SendTestCase(unittest.TestCase):
                 return Deferred()
 
         self.clock = Clock()
-        backend = TwistedBackend(agent=Hanging(), reactor=self.clock, timeout=5)
+        backend = TwistedBackend(agent=Hanging(), reactor=self.clock, timeout=Timeout(total=5))
         hasty = RequestOptions(timeout=Timeout(total=1)).apply(Request("https://slow.example/"))
         patient = RequestOptions(timeout=Timeout(total=60)).apply(Request("https://slow.example/"))
         endless = RequestOptions(timeout=Timeout(total=math.inf)).apply(
@@ -321,28 +343,135 @@ class SendTestCase(unittest.TestCase):
         self.clock.advance(60)
         self.assertEqual([deferred.called for deferred in sent], [True, True, True, False])
 
-    def test_a_read_timeout_is_refused(self) -> None:
+    def test_read_ends_the_wait_for_the_headers(self) -> None:
         """
-        Test that the part this backend cannot enforce is refused, not
-        ignored: for the backend when it is created, for a request
-        before anything is sent — while ``math.inf`` (no limit) is fine.
+        Test a server that does not answer: the read timeout ends the
+        wait — at the timeout, not before — the request is cancelled,
+        and the send fails with the library's TimeoutError.
+        """
+        cancelled: list[bool] = []
+        hanging: "Deferred[Any]" = Deferred(lambda _: cancelled.append(True))
+        backend = self.backend(hanging, timeout=Timeout(read=5))
+        sent = backend.send(Request("https://slow.example/"))
+
+        self.clock.advance(4.9)
+        self.assertFalse(sent.called)
+        self.clock.advance(0.2)
+        with self.assertRaisesRegex(TimeoutError, "sent nothing"):
+            deferred_result(sent)
+        self.assertEqual(cancelled, [True])
+        self.assertEqual(self.clock.getDelayedCalls(), [])
+
+    def test_an_answer_ends_the_wait(self) -> None:
+        """
+        Test that nothing is left on the clock when the response has
+        arrived: no timer that would fire into a finished request.
+        """
+        backend = self.backend(FakeTwistedResponse(body=b"ok"), timeout=Timeout(read=5, total=9))
+        self.assertEqual(deferred_result(backend.send(Request("https://x.example/"))).body, b"ok")
+        self.assertEqual(self.clock.getDelayedCalls(), [])
+
+    def test_the_wait_for_the_headers_allows_for_connecting(self) -> None:
+        """
+        Test a request without a body on an agent the backend created:
+        Twisted does not tell when the connection stands, so the time
+        the agent may take to connect is added to the wait — a slow
+        connection must not be taken for a silent server.
+        """
+        self.clock = Clock()
+        backend = TwistedBackend(reactor=self.clock, timeout=Timeout(connect=3, read=5))
+        backend._agent = FakeAgent(Deferred())
+        sent = backend.send(Request("https://slow.example/"))
+
+        self.clock.advance(7.9)
+        self.assertFalse(sent.called)
+        self.clock.advance(0.2)
+        with self.assertRaises(TimeoutError):
+            deferred_result(sent)
+
+    def test_with_a_body_the_wait_begins_when_it_is_written(self) -> None:
+        """
+        Test a request with a body: an upload may take as long as it
+        takes, and the silence of the server is counted from the moment
+        the body has been written — exactly, also on a created agent.
+        """
+        self.clock = Clock()
+        backend = TwistedBackend(reactor=self.clock, timeout=Timeout(connect=3, read=5))
+        self.agent = FakeAgent(Deferred())
+        backend._agent = self.agent
+        sent = backend.send(Request("https://slow.example/", "PUT", body=b"abc"))
+
+        self.clock.advance(600)  # still uploading
+        self.assertFalse(sent.called)
+        producer = self.agent.calls[0][3]
+        producer._done(None)  # what the write loop reports at its end
+        self.clock.advance(4.9)
+        self.assertFalse(sent.called)
+        self.clock.advance(0.2)
+        with self.assertRaises(TimeoutError):
+            deferred_result(sent)
+
+    def test_a_response_before_the_end_of_the_upload_is_not_timed(self) -> None:
+        """
+        Test a server that answers while the body is still being
+        written: the write ending afterwards must not start a wait for
+        a response that is there already.
+        """
+        pending: "Deferred[Any]" = Deferred()
+        backend = self.backend(pending, timeout=Timeout(read=5))
+        sent = backend.send(Request("https://x.example/", "PUT", body=b"abc"))
+        pending.callback(FakeTwistedResponse(code=413))
+        self.assertEqual(deferred_result(sent).status, 413)
+
+        self.agent.calls[0][3]._done(None)
+        self.assertEqual(self.clock.getDelayedCalls(), [])
+
+    def test_a_request_sets_its_own_read_timeout(self) -> None:
+        """
+        Test the request's own read timeout: it replaces the backend's,
+        and ``math.inf`` lifts it.
         """
         import math
 
-        with self.assertRaisesRegex(ValueError, "cannot enforce a read timeout"):
-            self.backend(Deferred(), timeout=Timeout(read=5))
+        class Hanging:
+            """An agent that never answers — each request its own Deferred."""
 
-        backend = self.backend(Deferred(), timeout=5)
-        request = RequestOptions(timeout=Timeout(read=5)).apply(Request("https://x.example/"))
-        with self.assertRaisesRegex(ValueError, "cannot enforce a read timeout"):
-            deferred_result(backend.send(request))
-        self.assertEqual(self.agent.calls, [])
+            def request(self, *args: Any, **kwargs: Any) -> "Deferred[Any]":
+                return Deferred()
 
-        unlimited = RequestOptions(timeout=Timeout(read=math.inf)).apply(
-            Request("https://x.example/")
+        self.clock = Clock()
+        backend = TwistedBackend(agent=Hanging(), reactor=self.clock, timeout=5)
+        hasty = RequestOptions(timeout=Timeout(read=1)).apply(Request("https://slow.example/"))
+        endless = RequestOptions(timeout=Timeout(read=math.inf)).apply(
+            Request("https://slow.example/")
         )
-        backend.send(unlimited)
-        self.assertEqual(len(self.agent.calls), 1)
+        sent = [
+            backend.send(request) for request in (hasty, Request("https://x.example/"), endless)
+        ]
+
+        self.clock.advance(2)
+        self.assertEqual([deferred.called for deferred in sent], [True, False, False])
+        self.clock.advance(4)
+        self.assertEqual([deferred.called for deferred in sent], [True, True, False])
+        self.clock.advance(3600)
+        self.assertEqual([deferred.called for deferred in sent], [True, True, False])
+        for deferred in sent[:2]:
+            with self.assertRaises(TimeoutError):
+                deferred_result(deferred)
+
+    def test_another_failure_is_not_turned_into_a_timeout(self) -> None:
+        """
+        Test that only the request the wait itself gave up becomes a
+        timeout: a connection that fails in time keeps its error.
+        """
+        pending: "Deferred[Any]" = Deferred()
+        backend = self.backend(pending, timeout=Timeout(read=5))
+        sent = backend.send(Request("https://nope.example/"))
+        pending.errback(Failure(DNSLookupError("no such host")))  # type: ignore[no-untyped-call]
+        with self.assertRaises(TransportError) as caught:
+            deferred_result(sent)
+        self.assertNotIsInstance(caught.exception, TimeoutError)
+        self.assertEqual(self.clock.getDelayedCalls(), [])
 
     def test_the_connect_timeout_belongs_to_the_agent(self) -> None:
         """
@@ -359,7 +488,9 @@ class SendTestCase(unittest.TestCase):
         agent: Any = created._agent
         self.assertEqual(agent._endpointFactory._connectTimeout, 3)
         default: Any = TwistedBackend(reactor=reactor, follow_redirects=False)._agent
-        self.assertIsNone(default._endpointFactory._connectTimeout)
+        self.assertEqual(default._endpointFactory._connectTimeout, 30)
+        unlimited: Any = TwistedBackend(reactor=reactor, timeout=None, follow_redirects=False)
+        self.assertIsNone(unlimited._agent._endpointFactory._connectTimeout)
 
         with self.assertRaisesRegex(ValueError, "an agent that was passed in"):
             self.backend(Deferred(), timeout=Timeout(connect=3))
@@ -504,9 +635,13 @@ class ManualTwistedResponse(FakeTwistedResponse):
 
     protocol: Any = None
 
+    transport_class: Any = None
+    """The transport to give the protocol (a ``RecordingTransport`` if
+    not set)."""
+
     def deliverBody(self, protocol: Any) -> None:
         self.protocol = protocol
-        self.transport = RecordingTransport()
+        self.transport = (self.transport_class or RecordingTransport)()
         protocol.makeConnection(self.transport)
 
     def data(self, chunk: bytes) -> None:
@@ -532,6 +667,25 @@ class RecordingTransport:
 
     def abortConnection(self) -> None:
         self.events.append("abort")
+
+
+class ProxyTransport:
+    """
+    What a body protocol really gets from Twisted: the proxy for the
+    producer side of the connection — which cannot abort, only stop.
+    """
+
+    def __init__(self) -> None:
+        self.events: list[str] = []
+
+    def pauseProducing(self) -> None:
+        self.events.append("pause")
+
+    def resumeProducing(self) -> None:
+        self.events.append("resume")
+
+    def stopProducing(self) -> None:
+        self.events.append("stop")
 
 
 class FakeThreadPool:
@@ -576,9 +730,8 @@ class ThreadedClock(Clock):
 
 class SpooledBodyTestCase(unittest.TestCase):
     """
-    tests for the body modes of
-    :py:class:`action0.client.backends.twisted.TwistedBackend`: spooling
-    through ``_SpoolingProtocol`` and the refusal to stream
+    tests for the preloaded and the spooled body mode of
+    :py:class:`action0.client.backends.twisted.TwistedBackend`
     """
 
     URL = "https://api.example.com/feed"
@@ -594,7 +747,7 @@ class SpooledBodyTestCase(unittest.TestCase):
         return RequestOptions(body=mode, **options).apply(Request(self.URL))
 
     def start(
-        self, max_memory: int = 4, timeout: "float | None" = None
+        self, max_memory: int = 4, timeout: "float | Timeout | None" = None
     ) -> "tuple[ManualTwistedResponse, ThreadedClock, list[Any]]":
         """
         Send a spooling request whose body the test delivers by hand, on
@@ -669,17 +822,6 @@ class SpooledBodyTestCase(unittest.TestCase):
             fake = FakeTwistedResponse(body=b"plain")
             backend = TwistedBackend(agent=FakeAgent(fake), reactor=Clock())
             self.assertEqual(deferred_result(backend.send(request)).body, b"plain")
-
-    def test_stream_is_refused_before_sending(self) -> None:
-        """
-        Test that asking for a streamed body fails the Deferred with a
-        ValueError naming the alternatives, without a request going out.
-        """
-        agent = FakeAgent(FakeTwistedResponse())
-        backend = TwistedBackend(agent=agent, reactor=Clock())
-        with self.assertRaisesRegex(ValueError, "BodyMode.SPOOL"):
-            deferred_result(backend.send(self.request(BodyMode.STREAM)))
-        self.assertEqual(agent.calls, [])
 
     def test_disk_writes_run_in_the_thread_pool(self) -> None:
         """
@@ -768,9 +910,8 @@ class SpooledBodyTestCase(unittest.TestCase):
 
     def test_preloaded_body_delimited_by_the_connection_end_is_complete(self) -> None:
         """
-        Test the same in the default mode: ``readBody`` reports such a
-        body as a PartialDownloadError, which must not fail the send —
-        while a connection that is really lost still does.
+        Test the same in the default mode: such a body must not fail
+        the send — while a connection that is really lost still does.
         """
         fake = ManualTwistedResponse()
         backend = TwistedBackend(agent=FakeAgent(fake), reactor=Clock())
@@ -792,12 +933,12 @@ class SpooledBodyTestCase(unittest.TestCase):
 
     def test_timeout_while_spooling_aborts_the_connection(self) -> None:
         """
-        Test that the backend timeout also covers the body: it aborts the
+        Test that a total also covers the body: it aborts the
         connection, discards the spool and fails with a TimeoutError.
         Data still trickling in is ignored.
         """
         spools = self.recorded_spools()
-        fake, clock, outcome = self.start(max_memory=1024, timeout=5.0)
+        fake, clock, outcome = self.start(max_memory=1024, timeout=Timeout(total=5.0))
         fake.data(b"abc")
         clock.advance(5.0)
 
@@ -817,7 +958,7 @@ class SpooledBodyTestCase(unittest.TestCase):
         closed under it: the cancellation waits for the write to return.
         """
         spools = self.recorded_spools()
-        fake, clock, outcome = self.start(max_memory=0, timeout=5.0)
+        fake, clock, outcome = self.start(max_memory=0, timeout=Timeout(total=5.0))
         fake.data(b"abc")
         clock.advance(5.0)
         self.assertIsInstance(outcome[0].value, TimeoutError)
@@ -846,3 +987,435 @@ class SpooledBodyTestCase(unittest.TestCase):
         assert isinstance(failure, Failure)
         self.assertIsInstance(failure.value, FileNotFoundError)
         self.assertEqual(fake.transport.events, ["pause", "abort"])
+
+    def test_silence_while_spooling_fails_the_response(self) -> None:
+        """
+        Test the read timeout on a spooled body: data that keeps coming
+        keeps the response alive beyond the timeout; a silence of that
+        length ends it — connection dropped, spool discarded, what comes
+        later ignored.
+        """
+        spools = self.recorded_spools()
+        fake, clock, outcome = self.start(max_memory=1024, timeout=Timeout(read=5))
+        for _ in range(3):
+            fake.data(b"abc")
+            clock.advance(4)
+        self.assertEqual(outcome, [])
+
+        clock.advance(1.1)
+        failure = outcome[0]
+        assert isinstance(failure, Failure)
+        self.assertIsInstance(failure.value, TimeoutError)
+        self.assertEqual(fake.transport.events, ["abort"])
+        self.assertTrue(spools[0].closed)
+
+        fake.data(b"late")
+        fake.end()
+        self.assertEqual(len(outcome), 1)
+        self.assertEqual(clock.getDelayedCalls(), [])
+
+    def test_a_slow_disk_is_not_a_silent_server(self) -> None:
+        """
+        Test that the read timeout does not run while the protocol
+        itself holds the connection back for a file write: however long
+        the disk takes, the response does not time out — and the watch
+        is back on when the transport is.
+        """
+        fake, clock, outcome = self.start(max_memory=0, timeout=Timeout(read=5))
+        fake.data(b"abc")  # a threaded write: the transport is paused
+        fake.data(b"def")  # was on its way already
+        clock.advance(600)
+        self.assertEqual(outcome, [])
+
+        clock.pool.run_next()
+        clock.pool.run_next()
+        self.assertEqual(fake.transport.events, ["pause", "resume"])
+        clock.advance(4.9)
+        self.assertEqual(outcome, [])
+        clock.advance(0.2)
+        self.assertIsInstance(outcome[0].value, TimeoutError)
+
+    def test_silence_while_preloading_fails_the_response(self) -> None:
+        """
+        Test the read timeout on a preloaded body: the first piece has
+        to come in time, and every further one.
+        """
+        for pieces in (0, 2):
+            with self.subTest(pieces=pieces):
+                fake = ManualTwistedResponse()
+                clock = Clock()
+                backend = TwistedBackend(
+                    agent=FakeAgent(fake), reactor=clock, timeout=Timeout(read=5)
+                )
+                outcome: list[Any] = []
+                backend.send(Request(self.URL)).addBoth(outcome.append)
+                for _ in range(pieces):
+                    fake.data(b"abc")
+                    clock.advance(4)
+                self.assertEqual(outcome, [])
+
+                clock.advance(5.1)
+                failure = outcome[0]
+                assert isinstance(failure, Failure)
+                self.assertIsInstance(failure.value, TimeoutError)
+                self.assertIn("sent nothing", str(failure.value))
+                self.assertEqual(fake.transport.events, ["abort"])
+                fake.end()  # what Twisted reports after the abort
+                self.assertEqual(clock.getDelayedCalls(), [])
+
+    def test_a_total_while_preloading_drops_the_connection(self) -> None:
+        """
+        Test that a total ending while the body is read does not leave
+        the download running: the connection is dropped. (Twisted's own
+        ``readBody`` cannot do that on a real connection.)
+        """
+        fake = ManualTwistedResponse()
+        clock = Clock()
+        backend = TwistedBackend(agent=FakeAgent(fake), reactor=clock, timeout=Timeout(total=5))
+        sent = backend.send(Request(self.URL))
+        fake.data(b"abc")
+        clock.advance(5)
+        with self.assertRaises(TimeoutError):
+            deferred_result(sent)
+        self.assertEqual(fake.transport.events, ["abort"])
+
+    def test_a_connection_that_cannot_abort_is_stopped(self) -> None:
+        """
+        Test dropping the connection through the transport Twisted
+        really hands to a body protocol — it has no ``abortConnection``.
+        """
+        fake = ManualTwistedResponse()
+        fake.transport_class = ProxyTransport
+        clock = Clock()
+        backend = TwistedBackend(agent=FakeAgent(fake), reactor=clock, timeout=Timeout(read=5))
+        sent = backend.send(self.request())
+        clock.advance(5)
+        with self.assertRaises(TimeoutError):
+            deferred_result(sent)
+        self.assertEqual(fake.transport.events, ["stop"])
+
+
+class StreamedBodyTestCase(unittest.TestCase):
+    """
+    tests for the streamed body mode of
+    :py:class:`action0.client.backends.twisted.TwistedBackend`: the body
+    is read in a coroutine while the test delivers it by hand
+    """
+
+    def start(
+        self, timeout: "float | Timeout | None" = None, buffer: "int | None" = None
+    ) -> "tuple[ManualTwistedResponse, Clock, Response]":
+        """
+        Send a request for a streamed body.
+
+        :param timeout: the backend timeout
+        :param buffer: the backend's ``stream_buffer``, if not the default
+        :return: the Twisted response to feed, the clock, and the
+                 response the send fired with
+        """
+        fake = ManualTwistedResponse(headers=[("Content-Type", "text/plain")])
+        clock = Clock()
+        backend = TwistedBackend(agent=FakeAgent(fake), reactor=clock, timeout=timeout)
+        if buffer is not None:
+            backend.stream_buffer = buffer
+        request = RequestOptions(body=BodyMode.STREAM).apply(Request("https://api.example.com/"))
+        return fake, clock, deferred_result(backend.send(request))
+
+    def read(self, response: Response) -> "tuple[list[bytes], Deferred[None]]":
+        """
+        Start reading a streamed body in a coroutine.
+
+        :param response: the response
+        :return: the list the chunks are appended to as they are read,
+                 and the Deferred of the coroutine — firing at the end
+                 of the body, failing with what the read raised
+        """
+        chunks: list[bytes] = []
+
+        async def consume() -> None:
+            producer = response.body_producer()
+            assert producer is not None
+            async for chunk in producer.achunks():
+                chunks.append(chunk)
+
+        return chunks, ensureDeferred(consume())
+
+    def test_streaming_can_be_the_default_of_the_backend(self) -> None:
+        """
+        Test ``stream=True``: bodies are streamed unless the request
+        says otherwise.
+        """
+        for request, streamed in (
+            (Request("https://api.example.com/"), True),
+            (
+                RequestOptions(body=BodyMode.PRELOAD).apply(Request("https://api.example.com/")),
+                False,
+            ),
+        ):
+            with self.subTest(streamed=streamed):
+                fake = FakeTwistedResponse(body=b"abc")
+                backend = TwistedBackend(agent=FakeAgent(fake), reactor=Clock(), stream=True)
+                response = deferred_result(backend.send(request))
+                self.assertEqual(isinstance(response.body, AsyncIterableBody), streamed)
+                read = deferred_result(ensureDeferred(response.abody_bytes()))
+                self.assertEqual(read, b"abc")
+
+    def test_saving_to_a_file_needs_a_spool_here(self) -> None:
+        """
+        Pin a limit of the streamed mode on Twisted: ``asave_body()``
+        does its file writes in worker threads of asyncio or trio, and
+        says so when neither is running. (``BodyMode.SPOOL`` writes the
+        file in the reactor's thread pool.)
+        """
+        import tempfile
+        from pathlib import Path
+
+        fake, _clock, response = self.start()
+        with tempfile.TemporaryDirectory() as directory:
+            saving = ensureDeferred(response.asave_body(Path(directory) / "body.bin"))
+            fake.data(b"abc")
+            fake.end()
+            with self.assertRaises(RuntimeError):
+                deferred_result(saving)
+
+    def test_send_fires_with_the_headers(self) -> None:
+        """
+        Test that the response is there before any of its body: status
+        and headers can be looked at, the body is a producer for
+        ``async for``.
+        """
+        fake, _clock, response = self.start()
+        self.assertEqual(response.status, 200)
+        self.assertEqual(response.headers["Content-Type"], "text/plain")
+        self.assertIsInstance(response.body, AsyncIterableBody)
+        self.assertEqual(fake.transport.events, [])
+
+    def test_chunks_are_handed_over_as_they_arrive(self) -> None:
+        """
+        Test the reading: each piece reaches the consumer when it
+        arrives, and the read ends with the body.
+        """
+        fake, _clock, response = self.start()
+        chunks, reading = self.read(response)
+        self.assertEqual(chunks, [])
+        fake.data(b"first, ")
+        self.assertEqual(chunks, [b"first, "])
+        fake.data(b"second")
+        self.assertEqual(chunks, [b"first, ", b"second"])
+        self.assertFalse(reading.called)
+        fake.end()
+        deferred_result(reading)
+        self.assertEqual(fake.transport.events, [])
+
+    def test_what_arrived_before_is_kept_for_the_consumer(self) -> None:
+        """
+        Test a consumer that starts late: nothing is lost — not the
+        pieces, and not the end of the body.
+        """
+        fake, _clock, response = self.start()
+        fake.data(b"first, ")
+        fake.data(b"second")
+        fake.end()
+        chunks, reading = self.read(response)
+        deferred_result(reading)
+        self.assertEqual(chunks, [b"first, ", b"second"])
+
+    def test_the_whole_body_can_be_awaited(self) -> None:
+        """
+        Test the shortcut of the response: ``abody_bytes()``.
+        """
+        fake, _clock, response = self.start()
+        joined = ensureDeferred(response.abody_bytes())
+        fake.data(b"first, ")
+        fake.data(b"second")
+        fake.end(PotentialDataLoss())  # delimited by the end of the connection
+        self.assertEqual(deferred_result(joined), b"first, second")
+
+    def test_a_consumer_that_is_behind_makes_the_connection_wait(self) -> None:
+        """
+        Test the bound on memory: when more than ``stream_buffer`` bytes
+        wait for the consumer the transport is paused, and resumed once
+        the consumer is down to half of that.
+        """
+        fake, _clock, response = self.start(buffer=8)
+        fake.data(b"abc")
+        self.assertEqual(fake.transport.events, [])
+        fake.data(b"defgh")  # 8 bytes held
+        self.assertEqual(fake.transport.events, ["pause"])
+        fake.data(b"ij")  # was on its way already: no second pause
+        self.assertEqual(fake.transport.events, ["pause"])
+
+        chunks, reading = self.read(response)  # reads all that is there
+        self.assertEqual(chunks, [b"abc", b"defgh", b"ij"])
+        self.assertEqual(fake.transport.events, ["pause", "resume"])
+        fake.end()
+        deferred_result(reading)
+
+    def test_silence_ends_the_stream(self) -> None:
+        """
+        Test the read timeout on a streamed body: data that keeps
+        coming keeps it alive; a silence ends it with a TimeoutError —
+        raised where the body is read, after the pieces that did
+        arrive — and drops the connection.
+        """
+        fake, clock, response = self.start(timeout=Timeout(read=5))
+        chunks, reading = self.read(response)
+        for _ in range(3):
+            fake.data(b"abc")
+            clock.advance(4)
+        self.assertFalse(reading.called)
+
+        clock.advance(1.1)
+        with self.assertRaisesRegex(TimeoutError, "sent nothing"):
+            deferred_result(reading)
+        self.assertEqual(chunks, [b"abc"] * 3)
+        self.assertEqual(fake.transport.events, ["abort"])
+        fake.end(ConnectionLost("aborted"))  # what Twisted reports afterwards
+        self.assertEqual(clock.getDelayedCalls(), [])
+
+    def test_a_silence_nobody_waited_through_shows_at_the_next_read(self) -> None:
+        """
+        Test a stream that timed out while the consumer was busy: the
+        consumer gets what arrived, then the error.
+        """
+        fake, clock, response = self.start(timeout=Timeout(read=5))
+        fake.data(b"abc")
+        clock.advance(5)
+        chunks, reading = self.read(response)
+        with self.assertRaises(TimeoutError):
+            deferred_result(reading)
+        self.assertEqual(chunks, [b"abc"])
+
+    def test_a_slow_consumer_is_not_a_silent_server(self) -> None:
+        """
+        Test that the read timeout does not run while the transport is
+        paused for the consumer: a consumer may take its time — and the
+        watch is back on when the transport is.
+        """
+        fake, clock, response = self.start(timeout=Timeout(read=5), buffer=4)
+        fake.data(b"abcd")
+        self.assertEqual(fake.transport.events, ["pause"])
+        clock.advance(600)
+
+        chunks, reading = self.read(response)
+        self.assertEqual(chunks, [b"abcd"])
+        self.assertEqual(fake.transport.events, ["pause", "resume"])
+        clock.advance(4.9)
+        self.assertFalse(reading.called)
+        clock.advance(0.2)
+        with self.assertRaises(TimeoutError):
+            deferred_result(reading)
+
+    def test_the_total_ends_with_the_headers(self) -> None:
+        """
+        Test the contract for streamed bodies: the total covers the
+        send, not the reading — nothing is left on the clock for it.
+        """
+        fake, clock, response = self.start(timeout=Timeout(total=5))
+        self.assertEqual(clock.getDelayedCalls(), [])
+        chunks, reading = self.read(response)
+        clock.advance(600)
+        fake.data(b"late but fine")
+        fake.end()
+        deferred_result(reading)
+        self.assertEqual(chunks, [b"late but fine"])
+
+    def test_a_broken_stream_raises_a_translated_error(self) -> None:
+        """
+        Test a connection lost midway: the pieces that arrived are
+        handed over, then the read fails with a TransportError.
+        """
+        fake, _clock, response = self.start()
+        chunks, reading = self.read(response)
+        fake.data(b"abc")
+        fake.end(ResponseFailed([Failure(ConnectionLost("reset"))]))  # type: ignore[no-untyped-call]
+        with self.assertRaises(TransportError) as caught:
+            deferred_result(reading)
+        self.assertNotIsInstance(caught.exception, TimeoutError)
+        self.assertEqual(chunks, [b"abc"])
+
+    def test_closing_an_unread_body_drops_the_connection(self) -> None:
+        """
+        Test ``aclose()`` on a response whose body nobody read: the
+        connection is dropped instead of the body downloaded, and what
+        still arrives is ignored.
+        """
+        fake, clock, response = self.start(timeout=Timeout(read=5))
+        fake.data(b"abc")
+        deferred_result(ensureDeferred(response.aclose()))
+        self.assertEqual(fake.transport.events, ["abort"])
+        self.assertEqual(clock.getDelayedCalls(), [])
+        fake.data(b"late")
+        fake.end(ConnectionLost("aborted"))
+
+    def test_closing_a_body_read_to_its_end_keeps_the_connection(self) -> None:
+        """
+        Test that a body that was consumed completely leaves its
+        connection alone — it can serve the next request.
+        """
+        fake, _clock, response = self.start()
+        chunks, reading = self.read(response)
+        fake.data(b"abc")
+        fake.end()
+        deferred_result(reading)
+        deferred_result(ensureDeferred(response.aclose()))
+        self.assertEqual(fake.transport.events, [])
+
+    def test_a_response_nobody_wants_drops_the_connection(self) -> None:
+        """
+        Test the last resort: a streamed response that is neither read
+        nor closed, just dropped, does not keep its connection — and one
+        that was read to its end is not touched then either.
+        """
+        fake, _clock, response = self.start()
+        fake.data(b"abc")
+        del response
+        self.assertEqual(fake.transport.events, ["abort"])
+
+        fake, _clock, response = self.start()
+        _chunks, reading = self.read(response)
+        fake.data(b"abc")
+        fake.end()
+        deferred_result(reading)
+        del response, reading
+        self.assertEqual(fake.transport.events, [])
+
+    def test_a_consumer_that_gives_up_drops_the_connection(self) -> None:
+        """
+        Test a read that is cancelled while it waits for data: the
+        connection is dropped, and data arriving afterwards does not
+        trip over the wait that is gone.
+        """
+        fake, _clock, response = self.start()
+        chunks, reading = self.read(response)
+        fake.data(b"abc")
+        reading.addErrback(lambda failure: None)
+        reading.cancel()
+        self.assertEqual(fake.transport.events, ["abort"])
+        fake.data(b"late")
+        fake.end(ConnectionLost("aborted"))
+        self.assertEqual(chunks, [b"abc"])
+
+    def test_a_stream_leaves_nothing_for_the_cycle_collector(self) -> None:
+        """
+        Test that a streamed response — read to its end, or ended by an
+        error — is freed by reference counting alone: under load the
+        cycle collector is what a client can least afford.
+        """
+        import gc
+
+        for reason in (None, ConnectionLost("reset")):
+            with self.subTest(reason=reason):
+                gc.collect()
+                gc.disable()
+                self.addCleanup(gc.enable)
+                try:
+                    fake, _clock, response = self.start(timeout=Timeout(read=5))
+                    chunks, reading = self.read(response)
+                    fake.data(b"abc")
+                    fake.end(reason)
+                    reading.addErrback(lambda failure: None)
+                    del fake, _clock, response, chunks, reading
+                    self.assertEqual(gc.collect(), 0)
+                finally:
+                    gc.enable()

@@ -1090,3 +1090,24 @@ class DiscardedResponseTestCase(unittest.IsolatedAsyncioTestCase):
         clock.pump([0])
         self.assertEqual(deferred_result(deferred).status, 200)
         self.assertEqual(self.closed, [1])
+
+    def test_deferred_with_an_async_body(self) -> None:
+        """
+        Test a streamed body as the Twisted backend hands it out — an
+        async one, which a plain ``close()`` refuses: it is closed with
+        its ``aclose``, before the next attempt.
+        """
+
+        async def chunks() -> AsyncIterator[bytes]:
+            yield b"data"
+
+        async def release() -> None:
+            self.closed.append(1)
+
+        clock = Clock()
+        rejected = Response(503, body=AsyncIterableBody(chunks(), aclose=release))
+        inner = DeferredStubBackend(rejected, Response(200))
+        deferred = RetryingDeferredBackend(inner, self.policy, reactor=clock).send(self.request)
+        self.assertEqual(self.closed, [1])
+        clock.pump([0])
+        self.assertEqual(deferred_result(deferred).status, 200)
