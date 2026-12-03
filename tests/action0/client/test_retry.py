@@ -1,8 +1,10 @@
 import datetime
 import email.utils
 import io
+import tempfile
 import unittest
 from collections.abc import AsyncIterator
+from pathlib import Path
 from typing import Any
 from typing import ClassVar
 
@@ -16,6 +18,7 @@ from action0.client import PayloadError
 from action0.client import RequestOptions
 from action0.client import RetryPolicy
 from action0.client import TransportError
+from action0.client import multipart_field
 from action0.client import query
 from action0.client.backends.futures import ThreadPoolBackend
 from action0.client.caching import CachingSyncBackend
@@ -29,6 +32,8 @@ from action0.client.testing import deferred_result
 from action0.req import AsyncIterableBody
 from action0.req import IterableBody
 from action0.req import Method
+from action0.req import MultipartBody
+from action0.req import Part
 from action0.req import Request
 from action0.req import Response
 from action0.req import SpooledBody
@@ -208,6 +213,60 @@ class RetryPolicyTestCase(unittest.TestCase):
                 self.assertFalse(policy.applies_to(request))
                 self.assertFalse(policy.should_retry_response(request, Response(503), 1))
                 self.assertFalse(policy.should_retry_error(request, TransportError("x"), 1))
+
+    def test_a_multipart_body_is_as_resendable_as_its_parts(self) -> None:
+        """
+        Test a form with files: it can be sent again if every part can —
+        text, bytes and a file given by its path — and not with a part
+        that streams from a generator.
+        """
+        policy = RetryPolicy(methods=None)
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "report.txt"
+            path.write_bytes(b"content")
+            again = MultipartBody(
+                {"title": "x", "raw": b"bytes", "file": Part.file(path), "tags": ["a", "b"]}
+            )
+            request = Request("https://example.com/", "POST", body=again)
+            self.assertTrue(policy.applies_to(request))
+
+            once = MultipartBody(
+                {"title": "x", "stream": Part(IterableBody(iter([b"data"])), filename="s.bin")}
+            )
+            request = Request("https://example.com/", "POST", body=once)
+            self.assertFalse(policy.applies_to(request))
+            RequestOptions(retry_safe=True).apply(request)
+            self.assertFalse(policy.applies_to(request))
+
+    def test_a_multipart_upload_is_sent_again_in_full(self) -> None:
+        """
+        Test a retried upload end to end: the second attempt carries the
+        whole form again, file included.
+        """
+
+        class Upload(JsonOperation[Any]):
+            method = "POST"
+            path = "/documents"
+            request_options = RequestOptions(retry_safe=True)
+            title: str = multipart_field()
+            file: Part = multipart_field()
+
+        bodies: list[bytes] = []
+        statuses = [503, 200]
+
+        def server(request: Request) -> Response:
+            bodies.append(request.body_bytes() or b"")
+            return Response(statuses.pop(0), body="{}")
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "report.txt"
+            path.write_bytes(b"the report")
+            backend = RetryingSyncBackend(StubBackend(server), RetryPolicy(attempts=2, backoff=0))
+            client = APIClient(backend, "https://api.example.com")
+            self.assertEqual(client.send(Upload(title="Q3", file=Part.file(path))), {})
+        self.assertEqual(len(bodies), 2)
+        self.assertEqual(bodies[0], bodies[1])
+        self.assertIn(b"the report", bodies[1])
 
     def test_bodies_that_can_be_read_again_are_retried(self) -> None:
         """

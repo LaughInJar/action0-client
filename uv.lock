@@ -84,8 +84,8 @@ docs = [
 
 [package.metadata]
 requires-dist = [
-    { name = "action0-req", specifier = ">=0.3.0,<0.4" },
-    { name = "action0-url", specifier = ">=0.2.1,<0.3" },
+    { name = "action0-req", specifier = ">=0.3.1,<0.4" },
+    { name = "action0-url", specifier = ">=0.2.2,<0.3" },
     { name = "aiohttp", marker = "extra == 'aiohttp'", specifier = ">=3.9" },
     { name = "aiohttp", marker = "extra == 'all'", specifier = ">=3.9" },
     { name = "httpx", marker = "extra == 'all'", specifier = ">=0.27" },
@@ -128,23 +128,23 @@ docs = [
 
 [[package]]
 name = "action0-req"
-version = "0.3.0"
+version = "0.3.1"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "action0-url" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/0b/be/ad5a94f4f8406da535fe101b5fd9fc76a43fc82d0a803ede4aaa4b506e1b/action0_req-0.3.0.tar.gz", hash = "sha256:69a4649c66de098e3758226d27c6ed77618359b5c0e46c93956dfc12e3b1723f", size = 209411, upload-time = "2026-11-26T16:37:58.72Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/d5/3e/7126925649f98afcd9f037e3f613472ccb216e9ef228874ea2d6cd94ea86/action0_req-0.3.1.tar.gz", hash = "sha256:aa1683577a0629530b1ffd587680fed4ae13239b5223b0399e72e205b49928bb", size = 222101, upload-time = "2026-12-02T16:32:13.03Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/ac/95/8b2e832cb8f40e381d13b48ad18a7572224f6f0bd60ac15514030eba7b4a/action0_req-0.3.0-py3-none-any.whl", hash = "sha256:3ac711ade043b6bec1636da81ddd134983761389c4c8e7b2b86f6b2dbe2ff66a", size = 61174, upload-time = "2026-11-26T16:37:57.34Z" },
+    { url = "https://files.pythonhosted.org/packages/27/9b/0f232fea53873e116a8bfb150c4f584a0406a0eb0f330bf6d936010d758f/action0_req-0.3.1-py3-none-any.whl", hash = "sha256:53bf4975616ed6978629a83f7b78ca40699da009bf47e14669a2795c9021d8b2", size = 67240, upload-time = "2026-12-02T16:32:11.816Z" },
 ]
 
 [[package]]
 name = "action0-url"
-version = "0.2.1"
+version = "0.2.2"
 source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/da/46/0ea01759640060aa2bf440dc034503c27f709e7f72408ad2e101c12a1cf5/action0_url-0.2.1.tar.gz", hash = "sha256:cf07ebd4824d5327f9902c042678dfd9eebe4ec3f59c7ed3b58942b73d213b66", size = 69898, upload-time = "2026-11-26T16:27:14.979Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/fa/fb/61953127f4270eebf1aeb0b18737be24262d59cf27cc4b251d81b85ee801/action0_url-0.2.2.tar.gz", hash = "sha256:d60351756b63e4f40470c98f231c6c0d9f5950b5a9d0f20c97c447b14859e1a5", size = 73730, upload-time = "2026-12-02T15:34:54.357Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/1c/ab/18d336f5e8fe39904e6476d3cfb9167ad0dff660560528105b9dba0d96b9/action0_url-0.2.1-py3-none-any.whl", hash = "sha256:3a98f9ccb8f2049c0c07d8dc988c8d3901550208cd97ae4199b6632ce3ace0f1", size = 31385, upload-time = "2026-11-26T16:27:13.714Z" },
+    { url = "https://files.pythonhosted.org/packages/8a/3f/389815222205a4dc0c17d74e9ba9182b5cc9f46da9ca3d07464721574e9b/action0_url-0.2.2-py3-none-any.whl", hash = "sha256:c130a88ead1ac46dc6f76db1fa04e8b0b061344110e86944894a96a6c18bde49", size = 32395, upload-time = "2026-12-02T15:34:53.013Z" },
 ]
 
 [[package]]

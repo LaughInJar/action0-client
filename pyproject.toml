@@ -12,8 +12,8 @@ requires-python = ">=3.11"
 # capped below the next minor: a minor release of a 0.x package may
 # change behaviour (as action0-url 0.2.0 did)
 dependencies = [
-    "action0-req>=0.3.0,<0.4",
-    "action0-url>=0.2.1,<0.3",
+    "action0-req>=0.3.1,<0.4",
+    "action0-url>=0.2.2,<0.3",
 ]
 keywords = ["http", "client", "api", "typed", "sync", "async", "twisted", "requests", "httpx", "aiohttp"]
 classifiers = [

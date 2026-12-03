@@ -5,6 +5,7 @@ from enum import Enum
 from typing import Any
 from typing import ClassVar
 
+from action0.client import APIClient
 from action0.client import APIError
 from action0.client import JsonOperation
 from action0.client import Operation
@@ -17,12 +18,16 @@ from action0.client.fields import form_field
 from action0.client.fields import header
 from action0.client.fields import json_body
 from action0.client.fields import json_field
+from action0.client.fields import multipart_field
 from action0.client.fields import path_param
 from action0.client.fields import query
 from action0.client.operation import _joined
 from action0.client.operation import _render_path
 from action0.client.operation import _template_parts
+from action0.client.testing import StubBackend
 from action0.req import Method
+from action0.req import MultipartBody
+from action0.req import Part
 from action0.req import Request
 from action0.req import Response
 from action0.req.body import BytesBody
@@ -228,6 +233,27 @@ class DefinitionTestCase(unittest.TestCase):
             class FormAndRaw(JsonOperation[Any]):
                 path = "/x"
                 grant_type: str = form_field()
+                raw: bytes = body()
+
+        with self.assertRaisesRegex(TypeError, "more than one request body"):
+
+            class MultipartAndForm(JsonOperation[Any]):
+                path = "/x"
+                file: bytes = multipart_field()
+                grant_type: str = form_field()
+
+        with self.assertRaisesRegex(TypeError, "more than one request body"):
+
+            class MultipartAndJson(JsonOperation[Any]):
+                path = "/x"
+                file: bytes = multipart_field()
+                name: str = json_field()
+
+        with self.assertRaisesRegex(TypeError, "more than one request body"):
+
+            class MultipartAndRaw(JsonOperation[Any]):
+                path = "/x"
+                file: bytes = multipart_field()
                 raw: bytes = body()
 
     def test_fields_are_inherited(self) -> None:
@@ -516,6 +542,166 @@ class AsRequestTestCase(unittest.TestCase):
         # the None field stayed out of the body, the secret out of the repr
         self.assertNotIn("code=", str(request.body))
         self.assertNotIn("s&cret", repr(Token(grant_type="x", client_secret="s&cret")))
+
+    def test_multipart_body(self) -> None:
+        """
+        Test the multipart body assembled from multipart_field()s: text
+        fields serialized like query parameters, wire names, a list as
+        repeated parts, ``None`` left out, a file with its name and
+        type — and the Content-Type naming the body's boundary.
+        """
+
+        class Upload(JsonOperation[Any]):
+            method = Method.POST
+            path = "/documents"
+            title: str = multipart_field()
+            color: Color = multipart_field()
+            published: datetime.date = multipart_field("publishedOn")
+            draft: bool = multipart_field()
+            tags: "list[str]" = multipart_field("tag", default_factory=list)
+            note: "str | None" = multipart_field(default=None)
+            file: "Part | None" = multipart_field(default=None)
+
+        operation = Upload(
+            title="Jahresbericht",
+            color=Color.RED,
+            published=datetime.date(2026, 12, 2),
+            draft=False,
+            tags=["finance", "2026"],
+            file=Part(b"%PDF-1.7", filename="bericht.pdf"),
+        )
+        request = operation.as_request("https://api.example.com")
+        sent = request.body
+        assert isinstance(sent, MultipartBody)
+        self.assertEqual(request.headers["Content-Type"], sent.content_type)
+        self.assertEqual(
+            [(name, part.content, part.filename, part.content_type) for name, part in sent.parts],
+            [
+                ("title", "Jahresbericht", None, None),
+                ("color", "red", None, None),
+                ("publishedOn", "2026-12-02", None, None),
+                ("draft", "false", None, None),
+                ("tag", "finance", None, None),
+                ("tag", "2026", None, None),
+                ("file", b"%PDF-1.7", "bericht.pdf", "application/pdf"),
+            ],
+        )
+        # the query is left alone
+        self.assertEqual(request.url.as_str(), "https://api.example.com/documents")
+
+    def test_multipart_content_passes_through(self) -> None:
+        """
+        Test the values that are content already: bytes, a producer and
+        a Part go into the body as they are — also inside a list — and
+        a custom serializer runs first.
+        """
+        producer = BytesBody(b"streamed")
+        part = Part.file(__file__, content_type="text/x-python")
+
+        class Upload(JsonOperation[Any]):
+            method = Method.POST
+            path = "/upload"
+            raw: bytes = multipart_field()
+            stream: Any = multipart_field()
+            files: "list[Any]" = multipart_field("file")
+            size: int = multipart_field(serialize=lambda value: f"{value} bytes")
+
+        request = Upload(
+            raw=b"\x00\x01", stream=producer, files=[part, b"second"], size=5
+        ).as_request("https://api.example.com")
+        sent = request.body
+        assert isinstance(sent, MultipartBody)
+        contents = [(name, part.content) for name, part in sent.parts]
+        self.assertEqual(contents[0], ("raw", b"\x00\x01"))
+        self.assertIs(contents[1][1], producer)
+        self.assertIs(sent.parts[2][1], part)
+        self.assertEqual(contents[3:], [("file", b"second"), ("size", "5 bytes")])
+
+    def test_multipart_content_type_is_not_overridden(self) -> None:
+        """
+        Test that a Content-Type the operation sets itself is kept (the
+        boundary is then the operation's business), and that the body
+        is otherwise announced with its own boundary.
+        """
+
+        class Preset(JsonOperation[Any]):
+            method = Method.POST
+            path = "/upload"
+            content_type: str = header("Content-Type")
+            file: bytes = multipart_field()
+
+        request = Preset(content_type="multipart/form-data; boundary=mine", file=b"x").as_request()
+        self.assertEqual(request.headers["Content-Type"], "multipart/form-data; boundary=mine")
+
+    def test_multipart_without_any_value_is_an_empty_form(self) -> None:
+        """
+        Test an operation whose multipart fields are all ``None``: an
+        empty form, still announced as one.
+        """
+
+        class Upload(JsonOperation[Any]):
+            method = Method.POST
+            path = "/upload"
+            file: "Part | None" = multipart_field(default=None)
+
+        request = Upload().as_request("https://api.example.com")
+        sent = request.body
+        assert isinstance(sent, MultipartBody)
+        self.assertEqual(sent.parts, ())
+        self.assertTrue(
+            request.headers["Content-Type"].startswith("multipart/form-data; boundary=")
+        )
+
+    def test_multipart_value_that_is_no_content_is_refused(self) -> None:
+        """
+        Test a value that is neither content nor a scalar: refused when
+        the request is built, like an unserializable query value.
+        """
+
+        class Upload(JsonOperation[Any]):
+            method = Method.POST
+            path = "/upload"
+            thing: Any = multipart_field()
+
+        with self.assertRaises(ValueError):
+            Upload(thing={"a": 1}).as_request()
+        with self.assertRaises(ValueError):
+            Upload(thing=[b"fine", object()]).as_request()
+
+    def test_multipart_upload_through_a_client(self) -> None:
+        """
+        Test the whole way: an operation with a file sent through a
+        client, the encoded body as the backend gets it.
+        """
+
+        class Upload(JsonOperation[Any]):
+            method = Method.POST
+            path = "/documents"
+            title: str = multipart_field()
+            file: Part = multipart_field()
+
+        stub = StubBackend(Response(201, body='{"id": 7}'))
+        client = APIClient(stub, "https://api.example.com")
+        result = client.send(Upload(title="Q3", file=Part(b"%PDF-1.7", filename="q3.pdf")))
+        self.assertEqual(result, {"id": 7})
+
+        sent = stub.requests[0]
+        boundary = sent.headers["Content-Type"].split("boundary=")[1]
+        self.assertEqual(
+            sent.body_bytes(),
+            (
+                f"--{boundary}\r\n"
+                'Content-Disposition: form-data; name="title"\r\n'
+                "\r\n"
+                "Q3\r\n"
+                f"--{boundary}\r\n"
+                'Content-Disposition: form-data; name="file"; filename="q3.pdf"\r\n'
+                "Content-Type: application/pdf\r\n"
+                "\r\n"
+                "%PDF-1.7\r\n"
+                f"--{boundary}--\r\n"
+            ).encode(),
+        )
 
     def test_form_without_any_value_is_an_empty_body(self) -> None:
         """

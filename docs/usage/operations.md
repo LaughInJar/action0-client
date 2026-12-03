@@ -127,11 +127,40 @@ class CreateItem(JsonOperation[Any]):
   # Content-Type: application/x-www-form-urlencoded
   ```
 
+- All `multipart_field()`s together form a `multipart/form-data` body —
+  the form with files, and what most upload endpoints expect:
+
+  ```python
+  from action0.client import multipart_field
+  from action0.req import Part
+
+
+  class UploadDocument(JsonOperation[Any]):
+      method = Method.POST
+      path = "/documents"
+
+      title: str = multipart_field()
+      tags: list[str] = multipart_field("tag", default_factory=list)  # one part per element
+      file: Part = multipart_field()
+
+
+  client.send(UploadDocument(title="Q3", tags=["finance"], file=Part.file("reports/q3.pdf")))
+  # Content-Type: multipart/form-data; boundary=...
+  ```
+
+  A text value serializes like a query parameter. `bytes` and a
+  {py:class}`~action0.req.body.BodyProducer` are sent as they are, and a
+  {py:class}`~action0.req.multipart.Part` carries a filename, a content
+  type or headers of its own — `Part.file(path)` streams a file from
+  disk, `Part(data, filename="q3.pdf")` wraps content you already have.
+  A request with such a body is [retried](retries.md) only if every
+  part can be read again: a file given by its path can, a part that
+  streams from a generator cannot.
 - `body()` sends one field as the raw body: `bytes`, `str` or a streaming
   {py:class}`~action0.req.body.BodyProducer`.
 - Only one of these body forms per operation (several `json_field()`s
-  *or* several `form_field()`s *or* a single `json_body()` / `body()`),
-  checked at class-creation time.
+  *or* several `form_field()`s *or* several `multipart_field()`s *or* a
+  single `json_body()` / `body()`), checked at class-creation time.
 
 Serialization is uniform and overridable: `None` means "not sent" (except
 for path parameters, which must not be `None`), enums send their

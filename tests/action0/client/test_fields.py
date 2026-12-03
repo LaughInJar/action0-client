@@ -11,6 +11,7 @@ from action0.client.fields import form_field
 from action0.client.fields import header
 from action0.client.fields import json_body
 from action0.client.fields import json_field
+from action0.client.fields import multipart_field
 from action0.client.fields import path_param
 from action0.client.fields import query
 
@@ -44,6 +45,7 @@ class SpecifierTestCase(unittest.TestCase):
             (json_field(), Location.JSON_FIELD),
             (json_body(), Location.JSON_BODY),
             (form_field(), Location.FORM_FIELD),
+            (multipart_field(), Location.MULTIPART_FIELD),
             (body(), Location.BODY),
         ]
         for field, location in cases:
@@ -58,6 +60,7 @@ class SpecifierTestCase(unittest.TestCase):
         self.assertEqual(spec_of(header("X-API-Key")).alias, "X-API-Key")
         self.assertEqual(spec_of(json_field("itemId")).alias, "itemId")
         self.assertEqual(spec_of(form_field("grant_type")).alias, "grant_type")
+        self.assertEqual(spec_of(multipart_field("upload")).alias, "upload")
         self.assertIsNone(spec_of(query()).alias)
 
     def test_serialize_callable(self) -> None:

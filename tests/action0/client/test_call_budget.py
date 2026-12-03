@@ -149,12 +149,15 @@ class CallBudgetTestCase(unittest.TestCase):
     """
 
     # The limits for all of action0 must hold with the oldest
-    # action0-req and action0-url this package supports (0.3.0 and
-    # 0.2.1), which make about 200 calls per send for headers and URLs.
-    # Their releases after those need about 80: when the minimum
-    # versions are raised, bring these two down to about 120 and 130.
-    ALL_FOR_A_GET = 240
-    ALL_FOR_A_PUT = 280
+    # action0-req and action0-url this package supports (0.3.1 and
+    # 0.2.2): 103 calls for the GET (104 async) and 114 for the PUT
+    # when they were set. The room above that is for patch releases of
+    # the two, not for this package — its own share has the tight
+    # limits in the tests. Before those versions a send made about 200
+    # calls for headers and URLs alone, which is what requiring them
+    # buys; the limits keep it from coming back unnoticed.
+    ALL_FOR_A_GET = 120
+    ALL_FOR_A_PUT = 130
 
     def test_the_counting_counts(self) -> None:
         """

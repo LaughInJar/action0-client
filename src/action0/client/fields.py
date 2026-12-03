@@ -67,6 +67,10 @@ class Location(Enum):
     FORM_FIELD = "form-field"
     """A key of the ``application/x-www-form-urlencoded`` request body."""
 
+    MULTIPART_FIELD = "multipart-field"
+    """A part of the ``multipart/form-data`` request body: a form field,
+    or a file."""
+
     BODY = "body"
     """The entire request body, raw: ``bytes``, ``str`` or a
     :py:class:`~action0.req.body.BodyProducer`."""
@@ -264,6 +268,62 @@ def form_field(
     :return: the dataclass field
     """
     spec = FieldSpec(Location.FORM_FIELD, alias=name, serialize=serialize)
+    return _field(spec, default, default_factory, repr)
+
+
+def multipart_field(
+    name: str | None = None,
+    *,
+    default: Any = dataclasses.MISSING,
+    default_factory: Any = dataclasses.MISSING,
+    serialize: Callable[[Any], Any] | None = None,
+    repr: bool = True,
+) -> Any:
+    """
+    Declare an operation field sent as a part of a
+    ``multipart/form-data`` request body — the form with files, and what
+    most upload endpoints expect. All ``multipart_field`` fields of an
+    operation together form that body
+    (a :py:class:`~action0.req.multipart.MultipartBody`).
+
+    What the value may be:
+
+    - text, a number, a bool, an enum member, a date — sent as a text
+      part, serialized like a query parameter;
+    - ``bytes``, or a :py:class:`~action0.req.body.BodyProducer`, whose
+      chunks are streamed;
+    - a :py:class:`~action0.req.multipart.Part` for a value with a
+      filename, a content type or headers of its own — a file:
+      ``Part.file("report.pdf")``;
+    - a list or tuple of those: one part per element, all under the
+      field's name;
+    - ``None``: the field is left out.
+
+    Cannot be combined with the JSON body specifiers,
+    :py:func:`form_field` or :py:func:`body`.
+
+    Example::
+
+        class UploadDocument(JsonOperation[Document]):
+            method = "POST"
+            path = "/documents"
+
+            title: str = multipart_field()
+            tags: list[str] = multipart_field("tag", default_factory=list)
+            file: Part = multipart_field()
+
+
+        client.send(UploadDocument(title="Q3", file=Part.file("q3.pdf")))
+
+    :param name: the field name on the wire; ``None`` uses the field name
+    :param default: the field default; without one the field is required
+    :param default_factory: a factory producing the default (for mutable
+                            defaults like lists)
+    :param serialize: a custom serializer applied to the value first
+    :param repr: whether the field shows up in the operation's ``repr()``
+    :return: the dataclass field
+    """
+    spec = FieldSpec(Location.MULTIPART_FIELD, alias=name, serialize=serialize)
     return _field(spec, default, default_factory, repr)
 
 
